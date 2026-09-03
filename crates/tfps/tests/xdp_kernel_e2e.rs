@@ -15,6 +15,7 @@ fn a_block_reaches_the_kernel_map_and_can_be_lifted() {
         Path::new(&obj),
         &iface,
         &[5999],
+        false,
     )
     .expect("attach XDP");
     enforcer.block(ip, 60).expect("block in the kernel map");

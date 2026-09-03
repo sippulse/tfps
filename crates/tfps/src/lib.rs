@@ -10,6 +10,7 @@
 pub mod apiban;
 pub mod capture;
 pub mod config;
+pub mod drops;
 pub mod guard;
 pub mod manual_log;
 pub mod store;

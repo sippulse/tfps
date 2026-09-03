@@ -13,6 +13,7 @@
 //!   shown is therefore a snapshot, and `status` says how old it is rather than letting
 //!   somebody draw conclusions from stale rows.
 
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use tfps::drops::{proto_name, DropRow};
 use tfps::say;
 use tfps::store::{BlockRow, SourceFilter, Store};
 use tfps::xdp::{monotonic_ns, Blocklist};
@@ -35,6 +37,7 @@ USAGE: tfps_ctl <command> [options]
   status                       what is running, what is blocked, how fresh the state is
   stats                        every counter: kernel drops, traffic mix, what got blocked
   banned [--why]               list condemned sources, with time left
+  dropped [--limit N] [--ip IP] what blocked sources kept sending, and why they were blocked
   unban <ip>... | --all        lift a block. The precision measure of this product
   ban <ip> [--ttl N]           condemn a source by hand (default ttl: 3600s, 0 = forever)
   sources [filters]            list learned sources and the countries they call
@@ -181,6 +184,7 @@ fn main() -> ExitCode {
         "status" => status(&args),
         "stats" => stats(&args),
         "banned" => banned(&args),
+        "dropped" => dropped(&args),
         "unban" => unban(&args),
         "ban" => ban(&args),
         "sources" => sources(&args),
@@ -327,6 +331,10 @@ struct KernelDoc {
     seen: u64,
     dropped: u64,
     expired: u64,
+    /// Drop events the XDP program handed to the daemon: the sample, not the volume.
+    reported: u64,
+    /// Drop events the ring buffer had no room for.
+    lost: u64,
 }
 
 /// The TRAFFIC block of `stats --json`: the last checkpoint's counters,
@@ -399,6 +407,11 @@ struct StatsDoc {
     calibration: Option<std::collections::BTreeMap<String, Option<f64>>>,
     learned: LearnedDoc,
     blocks: BlocksDoc,
+    /// The `STILL SENDING` block: the most active blocked sources the daemon has seen
+    /// dropping, from `drop_log`. `null` when that table cannot be read (a database
+    /// last written by a daemon older than the drop log), never an empty list,
+    /// because "nothing was dropped" and "this tool could not tell" are different facts.
+    still_sending: Option<Vec<DroppedDoc>>,
 }
 
 /// The four totals the human `LEARNED` block prints.
@@ -493,7 +506,7 @@ fn calibration_doc(line: Option<&str>) -> Option<std::collections::BTreeMap<Stri
 /// checkpoint parsing — are computed and tested on their own below.
 #[allow(clippy::too_many_arguments)]
 fn stats_doc(
-    kernel: Option<(u64, u64, u64)>,
+    kernel: Option<KernelDoc>,
     condemnation: Option<(usize, usize, usize)>,
     traffic: Option<TrafficDoc>,
     running_for_secs: Option<u32>,
@@ -501,13 +514,10 @@ fn stats_doc(
     calibration: Option<std::collections::BTreeMap<String, Option<f64>>>,
     learned: LearnedDoc,
     blocks: BlocksDoc,
+    still_sending: Option<Vec<DroppedDoc>>,
 ) -> StatsDoc {
     StatsDoc {
-        kernel: kernel.map(|(seen, dropped, expired)| KernelDoc {
-            seen,
-            dropped,
-            expired,
-        }),
+        kernel,
         condemnation: condemnation.map(|(condemned_now, perimeter_manual, apiban_feed_only)| {
             CondemnationDoc {
                 condemned_now,
@@ -521,6 +531,7 @@ fn stats_doc(
         calibration,
         learned,
         blocks,
+        still_sending,
     }
 }
 
@@ -578,9 +589,13 @@ fn stats(args: &Args) -> Result<(), String> {
         // same pattern `banned --json` uses): its own kernel counter read,
         // its own store open, its own blocklist open. Kept separate so
         // every line below this block stays untouched.
-        let kernel = tfps::xdp::live_counters()
-            .ok()
-            .map(|c| (c.seen, c.dropped, c.expired));
+        let kernel = tfps::xdp::live_counters().ok().map(|c| KernelDoc {
+            seen: c.seen,
+            dropped: c.dropped,
+            expired: c.expired,
+            reported: c.reported,
+            lost: c.lost,
+        });
         let s = Store::open_readonly(&args.db)?;
         let apiban = s.apiban_all().unwrap_or_default();
         let audit: std::collections::HashSet<String> = s
@@ -619,6 +634,12 @@ fn stats(args: &Args) -> Result<(), String> {
             window(86_400)?,
             window(604_800)?,
         );
+        let still_sending = s.dropped(STILL_SENDING, None).ok().map(|rows| {
+            explain_drops(args, &s, rows)
+                .into_iter()
+                .map(|(r, why)| dropped_doc(r, why))
+                .collect()
+        });
         say!(
             "{}",
             tfps::json_line(&stats_doc(
@@ -630,6 +651,7 @@ fn stats(args: &Args) -> Result<(), String> {
                 calibration,
                 learned_doc(pairs, peers, countries, intl_calls),
                 blocks,
+                still_sending,
             ))?
         );
         return Ok(());
@@ -648,6 +670,18 @@ fn stats(args: &Args) -> Result<(), String> {
                 c.dropped
             );
             say!("  blocks expired    : {}", c.expired);
+            // The sample the daemon saw of those drops. A non-zero `lost` means the
+            // ring buffer overflowed and the sample is thinner than the policy says.
+            say!(
+                "  drops reported    : {} events to userspace, {} lost{}",
+                c.reported,
+                c.lost,
+                if c.lost > 0 {
+                    " — the daemon is not draining fast enough"
+                } else {
+                    ""
+                }
+            );
         }
         Err(e) => say!("KERNEL  (live)\n  unavailable — {e}"),
     }
@@ -747,6 +781,25 @@ fn stats(args: &Args) -> Result<(), String> {
         let total: u32 = rows.iter().map(|(_, n)| n).sum();
         let detail: Vec<String> = rows.iter().map(|(r, n)| format!("{r}:{n}")).collect();
         say!("  {label:<16} {total:>10}  {}", detail.join(" "));
+    }
+
+    // What the blocked sources did next. A few here; `dropped` has the rest. A database
+    // last written by a daemon older than the drop log has no table to read, and says so.
+    match s.dropped(STILL_SENDING, None) {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => {
+            say!("\nSTILL SENDING  (blocked sources seen dropping, as of the last checkpoint)");
+            for r in &rows {
+                say!(
+                    "  {:<16} {:>10}  {} ago  {}",
+                    r.ip,
+                    r.drops,
+                    ago(now.saturating_sub(r.last_ts)),
+                    r.last_line
+                );
+            }
+        }
+        Err(e) => say!("\nSTILL SENDING\n  unavailable — {e}"),
     }
     Ok(())
 }
@@ -1116,28 +1169,15 @@ fn banned(args: &Args) -> Result<(), String> {
         say!("nothing is blocked");
         return Ok(());
     }
-    // Attribute each block once, block_log winning over the APIBAN feed — a scanner is
-    // often on both (APIBAN's honeypots catch the same tools), and the *reason* we
-    // condemned it is the perimeter one, not the feed. Load both sets once.
+    // Load both sets once; each block is then explained by the rule `dropped` shares.
     let store = Store::open_readonly(&args.db).ok();
     let apiban = store
         .as_ref()
         .and_then(|s| s.apiban_all().ok())
         .unwrap_or_default();
-    // ip -> (reason, detail), most recent block per ip (rows come newest-first).
-    let mut audit: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
     let wanted: std::collections::HashSet<Ipv4Addr> = entries.iter().map(|(ip, _)| *ip).collect();
     let manual = manual_record(args, &wanted);
-    let mut newest: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    if let Some(s) = store.as_ref() {
-        if let Ok(rows) = s.blocks(1_000_000, None) {
-            newest = newest_audit_ts(&rows, &manual_banned(&manual));
-            for r in rows {
-                audit.entry(r.ip).or_insert((r.reason, r.detail));
-            }
-        }
-    }
+    let (audit, newest) = latest_audit(store.as_ref(), &manual);
 
     let now_ns = monotonic_ns();
     let (mut n_perimeter, mut n_apiban, mut n_unknown) = (0usize, 0usize, 0usize);
@@ -1159,15 +1199,7 @@ fn banned(args: &Args) -> Result<(), String> {
             Tally::Apiban => n_apiban += 1,
             Tally::Unattributed => n_unknown += 1,
         }
-        let why = if let Some((_, detail, source)) = by_manual {
-            format!("manual ({detail}) by {source}")
-        } else if let Some((reason, detail)) = by_audit {
-            format!("{reason} ({detail})")
-        } else if by_feed {
-            "apiban (feed)".to_string()
-        } else {
-            "not in this audit log".to_string()
-        };
+        let why = why_line(why_blocked(by_manual, by_audit, by_feed).as_ref());
         if args.why {
             say!("{ip_s:<16} {left:>10}  {why}");
         } else {
@@ -1182,6 +1214,203 @@ fn banned(args: &Args) -> Result<(), String> {
         } else {
             String::new()
         }
+    );
+    Ok(())
+}
+
+/// How many sources `stats` shows under `STILL SENDING`; `dropped` has the rest.
+const STILL_SENDING: usize = 5;
+
+/// ip -> (reason, detail) for the most recent block of each address in the audit log,
+/// and the newest audit row's time for each address whose latest manual action is a
+/// ban — the two inputs `manual_attribution` and `why_blocked` take.
+fn latest_audit(
+    store: Option<&Store>,
+    manual: &HashMap<Ipv4Addr, tfps::manual_log::ManualAction>,
+) -> (HashMap<String, (String, String)>, HashMap<String, u32>) {
+    let mut audit = HashMap::new();
+    let mut newest = HashMap::new();
+    if let Some(s) = store {
+        if let Ok(rows) = s.blocks(1_000_000, None) {
+            newest = newest_audit_ts(&rows, &manual_banned(manual));
+            // Rows come newest-first, so the first one seen per address is the latest.
+            for r in rows {
+                audit.entry(r.ip).or_insert((r.reason, r.detail));
+            }
+        }
+    }
+    (audit, newest)
+}
+
+/// Why one address is blocked, as far as this tool can tell.
+#[derive(Debug, PartialEq, Eq)]
+struct Why {
+    reason: String,
+    detail: String,
+    /// Who placed it, for a manual ban only.
+    source: Option<String>,
+}
+
+/// The one rule `banned` and `dropped` both explain a block by, so the same address is
+/// never a scanner in one listing and unattributed in the other.
+///
+/// A manual ban no daemon block has superseded wins (`manual_attribution` decides
+/// that); then the audit log; then the APIBAN feed. The audit log outranks the feed
+/// because a scanner is often on both — APIBAN's honeypots catch the same tools — and
+/// the reason this system condemned it is the perimeter one. `None` when nothing here
+/// explains the block.
+fn why_blocked(
+    by_manual: Option<(String, String, String)>,
+    by_audit: Option<&(String, String)>,
+    by_feed: bool,
+) -> Option<Why> {
+    if let Some((reason, detail, source)) = by_manual {
+        Some(Why {
+            reason,
+            detail,
+            source: Some(source),
+        })
+    } else if let Some((reason, detail)) = by_audit {
+        Some(Why {
+            reason: reason.clone(),
+            detail: detail.clone(),
+            source: None,
+        })
+    } else if by_feed {
+        Some(Why {
+            reason: "apiban".to_string(),
+            detail: "feed".to_string(),
+            source: None,
+        })
+    } else {
+        None
+    }
+}
+
+/// The REASON column `banned --why` and `dropped` print.
+fn why_line(why: Option<&Why>) -> String {
+    match why {
+        Some(Why {
+            reason,
+            detail,
+            source: Some(source),
+        }) => format!("{reason} ({detail}) by {source}"),
+        Some(Why { reason, detail, .. }) => format!("{reason} ({detail})"),
+        None => "not in this audit log".to_string(),
+    }
+}
+
+/// What `dropped --json` says about one source, and what `stats --json` lists under
+/// `still_sending`.
+///
+/// `drops` is the kernel's exact count; `events` is the sample the XDP program
+/// reported (the first few drops per source per second). Times are epoch seconds,
+/// as everywhere else in this contract. `reason`/`detail`/`source` follow `banned
+/// --json`: the same attribution, `null` when nothing explains the block, and
+/// `source` only on a manual ban.
+#[derive(Serialize)]
+struct DroppedDoc {
+    ip: String,
+    drops: u64,
+    events: u64,
+    first_seen: u32,
+    last_seen: u32,
+    last_port: u16,
+    last_len: u16,
+    last_proto: &'static str,
+    last_line: String,
+    reason: Option<String>,
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+fn dropped_doc(r: DropRow, why: Option<Why>) -> DroppedDoc {
+    let (reason, detail, source) = match why {
+        Some(w) => (Some(w.reason), Some(w.detail), w.source),
+        None => (None, None, None),
+    };
+    DroppedDoc {
+        ip: r.ip,
+        drops: r.drops,
+        events: r.events,
+        first_seen: r.first_ts,
+        last_seen: r.last_ts,
+        last_port: r.last_port,
+        last_len: r.last_len,
+        last_proto: proto_name(r.last_proto),
+        last_line: r.last_line,
+        reason,
+        detail,
+        source,
+    }
+}
+
+/// Each drop row with the explanation `banned` would give its address.
+fn explain_drops(args: &Args, s: &Store, rows: Vec<DropRow>) -> Vec<(DropRow, Option<Why>)> {
+    let wanted: HashSet<Ipv4Addr> = rows.iter().filter_map(|r| r.ip.parse().ok()).collect();
+    let manual = manual_record(args, &wanted);
+    let (audit, newest) = latest_audit(Some(s), &manual);
+    let apiban = s.apiban_all().unwrap_or_default();
+    rows.into_iter()
+        .map(|r| {
+            let by_manual =
+                r.ip.parse()
+                    .ok()
+                    .and_then(|ip| manual_attribution(ip, &manual, newest.get(&r.ip).copied()));
+            let why = why_blocked(by_manual, audit.get(&r.ip), apiban.contains(&r.ip));
+            (r, why)
+        })
+        .collect()
+}
+
+/// What blocked sources kept sending, from the table the daemon flushes at checkpoint.
+///
+/// The counts are the kernel's and exact; the request line is from the latest sampled
+/// event. The "why" is the same attribution `banned` gives, so the two commands never
+/// disagree about an address.
+fn dropped(args: &Args) -> Result<(), String> {
+    let s = Store::open_readonly(&args.db)?;
+    let rows = explain_drops(args, &s, s.dropped(args.limit, args.ip.as_deref())?);
+    if args.json {
+        for (r, why) in rows {
+            say!("{}", tfps::json_line(&dropped_doc(r, why))?);
+        }
+        return Ok(());
+    }
+    if rows.is_empty() {
+        say!(
+            "no dropped traffic recorded — the daemon writes this at checkpoint (every 5 \
+             minutes), and only its own XDP program reports drops"
+        );
+        return Ok(());
+    }
+    let now = now();
+    say!(
+        "{:<16} {:>9} {:>7} {:>7}  {:<24} LAST REQUEST",
+        "SOURCE",
+        "DROPPED",
+        "EVENTS",
+        "LAST",
+        "WHY BLOCKED"
+    );
+    for (r, why) in &rows {
+        say!(
+            "{:<16} {:>9} {:>7} {:>7}  {:<24} {}:{} {}",
+            r.ip,
+            r.drops,
+            r.events,
+            ago(now.saturating_sub(r.last_ts)),
+            why_line(why.as_ref()),
+            proto_name(r.last_proto),
+            r.last_port,
+            r.last_line
+        );
+    }
+    say!(
+        "\n{} sources. DROPPED is the kernel's exact count; EVENTS is the sample it reported \
+         (the first few drops per source per second).",
+        rows.len()
     );
     Ok(())
 }
@@ -3110,6 +3339,7 @@ mod tests {
             None,
             learned_doc(0, 0, 0, 0),
             blocks_doc(0, vec![], vec![], vec![]),
+            None,
         );
         let line = tfps::json_line(&d).unwrap();
         assert!(line.contains(r#""kernel":null"#), "{line}");
@@ -3119,7 +3349,7 @@ mod tests {
     #[test]
     fn stats_doc_reports_live_counters_when_they_are_readable() {
         let d = stats_doc(
-            Some((100, 40, 3)),
+            Some(kernel_doc(100, 40, 3)),
             Some((7, 5, 2)),
             None,
             None,
@@ -3127,11 +3357,121 @@ mod tests {
             None,
             learned_doc(0, 0, 0, 0),
             blocks_doc(0, vec![], vec![], vec![]),
+            None,
         );
         let line = tfps::json_line(&d).unwrap();
         assert!(line.contains(r#""seen":100"#), "{line}");
         assert!(line.contains(r#""dropped":40"#), "{line}");
         assert!(line.contains(r#""expired":3"#), "{line}");
+        assert!(
+            line.contains(r#""reported":4,"lost":1"#),
+            "the drop sample and its losses are part of the kernel block: {line}"
+        );
+    }
+
+    fn kernel_doc(seen: u64, dropped: u64, expired: u64) -> KernelDoc {
+        KernelDoc {
+            seen,
+            dropped,
+            expired,
+            reported: 4,
+            lost: 1,
+        }
+    }
+
+    fn drop_row(ip: &str, drops: u64) -> DropRow {
+        DropRow {
+            ip: ip.to_string(),
+            first_ts: 100,
+            last_ts: 160,
+            drops,
+            events: 4,
+            last_port: 5060,
+            last_len: 300,
+            last_proto: 17,
+            last_line: "OPTIONS sip:100@example.test SIP/2.0".to_string(),
+        }
+    }
+
+    /// `still_sending` follows the rest of `stats --json`: a drop log this tool
+    /// could not read is `null`, an empty one is `[]`.
+    #[test]
+    fn stats_doc_tells_an_unreadable_drop_log_from_an_empty_one() {
+        let doc = |still_sending| {
+            tfps::json_line(&stats_doc(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                learned_doc(0, 0, 0, 0),
+                blocks_doc(0, vec![], vec![], vec![]),
+                still_sending,
+            ))
+            .unwrap()
+        };
+        assert!(doc(None).ends_with(r#""still_sending":null}"#));
+        assert!(doc(Some(vec![])).ends_with(r#""still_sending":[]}"#));
+        let one = doc(Some(vec![dropped_doc(drop_row("198.51.100.7", 30), None)]));
+        assert!(one.contains(r#""ip":"198.51.100.7","drops":30"#), "{one}");
+    }
+
+    #[test]
+    fn a_dropped_document_carries_the_kernel_count_and_the_sampled_request() {
+        let why = why_blocked(
+            None,
+            Some(&("scanner".to_string(), "sipvicious".to_string())),
+            false,
+        );
+        let line = tfps::json_line(&dropped_doc(drop_row("198.51.100.7", 30), why)).unwrap();
+        assert_eq!(
+            line,
+            r#"{"ip":"198.51.100.7","drops":30,"events":4,"first_seen":100,"last_seen":160,"last_port":5060,"last_len":300,"last_proto":"udp","last_line":"OPTIONS sip:100@example.test SIP/2.0","reason":"scanner","detail":"sipvicious"}"#
+        );
+        let unexplained = tfps::json_line(&dropped_doc(drop_row("198.51.100.9", 1), None)).unwrap();
+        assert!(
+            unexplained.ends_with(r#""reason":null,"detail":null}"#),
+            "nothing explains it, and the document says so rather than guessing: {unexplained}"
+        );
+    }
+
+    // `banned` and `dropped` explain an address by one rule, so the same address is
+    // never a scanner in one listing and unattributed in the other.
+
+    #[test]
+    fn the_audit_log_outranks_the_feed() {
+        // A scanner is often on both: APIBAN's honeypots catch the same tools. The
+        // reason this system condemned it is the perimeter one.
+        let audit = ("scanner".to_string(), "sipvicious".to_string());
+        let why = why_blocked(None, Some(&audit), true);
+        assert_eq!(why_line(why.as_ref()), "scanner (sipvicious)");
+    }
+
+    #[test]
+    fn a_manual_ban_outranks_the_audit_log_and_names_who_placed_it() {
+        let audit = ("scanner".to_string(), "sipvicious".to_string());
+        let manual = (
+            "manual".to_string(),
+            "toll fraud".to_string(),
+            "sipnab".to_string(),
+        );
+        let why = why_blocked(Some(manual), Some(&audit), true);
+        assert_eq!(why_line(why.as_ref()), "manual (toll fraud) by sipnab");
+        let doc = dropped_doc(drop_row("198.51.100.7", 1), why);
+        assert_eq!(doc.source.as_deref(), Some("sipnab"));
+    }
+
+    #[test]
+    fn the_feed_is_named_when_nothing_else_explains_the_block() {
+        let why = why_blocked(None, None, true);
+        assert_eq!(why_line(why.as_ref()), "apiban (feed)");
+    }
+
+    #[test]
+    fn an_unattributed_block_says_so() {
+        assert_eq!(why_blocked(None, None, false), None);
+        assert_eq!(why_line(None), "not in this audit log");
     }
 
     /// The condemnation summary gets the same null-not-zero treatment as the
@@ -3143,7 +3483,7 @@ mod tests {
     #[test]
     fn stats_doc_nulls_the_condemnation_block_when_the_blocklist_is_unreachable() {
         let d = stats_doc(
-            Some((100, 40, 3)),
+            Some(kernel_doc(100, 40, 3)),
             None,
             None,
             None,
@@ -3151,6 +3491,7 @@ mod tests {
             None,
             learned_doc(0, 0, 0, 0),
             blocks_doc(0, vec![], vec![], vec![]),
+            None,
         );
         let line = tfps::json_line(&d).unwrap();
         assert!(line.contains(r#""condemnation":null"#), "{line}");
@@ -3360,7 +3701,7 @@ mod tests {
             .filter_map(|l| l.split_whitespace().next().map(str::to_string))
             .filter(|w| w.chars().all(|c| c.is_ascii_lowercase()))
             .collect();
-        assert_eq!(names.len(), 11, "expected 11 subcommands, got {names:?}");
+        assert_eq!(names.len(), 12, "expected 12 subcommands, got {names:?}");
 
         let src = include_str!("tfps_ctl.rs");
         for n in &names {
