@@ -10,19 +10,19 @@
 //!
 //! Needs `CAP_NET_RAW` (capture), plus `CAP_BPF` and `CAP_NET_ADMIN` (XDP).
 
+use tfps::capture::{self, Direction, Merge};
 use tfps::{apiban, config, say, store, xdp};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use socket2::{Domain, Protocol, Socket, Type};
 use tfps_core::dialplan::DialPlan;
 use tfps_core::disposition::{disposition, is_one_way, Disposition};
+use tfps_core::egress::EgressFilter;
 use tfps_core::engine::{Decision, Engine, Mode};
 use tfps_core::net::{classify_other, parse_ipv4_udp, tcp_ports, NotUdp};
 use tfps_core::novelty::Timestamp;
@@ -34,13 +34,6 @@ const APIBAN_ID_KEY: &str = "apiban_id";
 /// permanent verdict, and an address that left the feed a week ago has probably been
 /// cleaned up or reassigned.
 const APIBAN_RETENTION_SECS: u32 = 7 * 24 * 3600;
-
-/// `AF_PACKET` on Linux. `socket2` exposes no constant for this family, so the value goes
-/// in directly — it has been stable in the Linux ABI forever.
-const AF_PACKET: i32 = 17;
-
-/// `ETH_P_IP` in network order, as `AF_PACKET`'s `socket(2)` expects.
-const ETH_P_IP_BE: i32 = 0x0008;
 
 /// A generous MTU: SIP over UDP rarely exceeds this, and what does gets fragmented.
 const BUF: usize = 65_536;
@@ -635,11 +628,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let sock = match Socket::new(
-        Domain::from(AF_PACKET),
-        Type::DGRAM,
-        Some(Protocol::from(ETH_P_IP_BE)),
-    ) {
+    let incoming = match capture::open_incoming() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: could not open the capture socket: {e}");
@@ -647,19 +636,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The softswitch's own answers leave this host as outgoing frames, which the incoming
+    // socket is never handed. Without them a softswitch on this host never shows a 401,
+    // and failed-authentication blocking cannot fire (issue #12).
+    let outgoing = match capture::open_outgoing(capture::loopback_ifindex()) {
+        Ok(s) => {
+            say!("  capture           : incoming + outgoing (answers from this host are seen)");
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!("WARNING: could not open the outgoing capture socket: {e}");
+            eprintln!("         answers sent by a softswitch on this host will not be seen;");
+            eprintln!("         failed-authentication blocking needs them.");
+            None
+        }
+    };
+    let mut sock = Merge::new(incoming, outgoing);
+    let mut egress = EgressFilter::default();
+    let mono = Instant::now();
 
-    // A read timeout so the loop wakes even with no traffic. **Without this the silence
-    // alarm can never fire**: it would sit inside a loop that only runs when a packet
-    // arrives, and a system seeing nothing would stay mute — precisely the fail2ban failure
-    // mode this project uses as its difference (`SPEC.md` §12).
-    if let Err(e) = sock.set_read_timeout(Some(Duration::from_secs(1))) {
-        eprintln!("warning: could not set a read timeout: {e}");
-        eprintln!("         the silence alarm may not fire on a quiet link.");
-    }
-
-    // `socket2::Socket` implements `Read`, which allows a normal buffer and avoids
-    // `MaybeUninit` — and therefore avoids `unsafe`, which the workspace forbids.
-    let mut sock = sock;
     let mut buf = vec![0u8; BUF];
     let mut last_report = start.0;
     let mut seen_ports: BTreeMap<u16, u64> = BTreeMap::new();
@@ -742,19 +737,13 @@ fn main() -> ExitCode {
     let mut auth_blind_warned = false;
 
     loop {
-        let n = match sock.read(&mut buf) {
-            Ok(n) => n,
-            // Timeout and interruption are not errors: they are the chance to report on a quiet link.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                0
-            }
+        // A one-second wait so the loop wakes even with no traffic. **Without this the
+        // silence alarm can never fire**: it would sit inside a loop that only runs when a
+        // packet arrives (`SPEC.md` §12).
+        let (dir, n) = match sock.recv_timeout(&mut buf, Duration::from_secs(1)) {
+            Ok(Some(got)) => got,
+            // A timeout is not an error: it is the chance to report on a quiet link.
+            Ok(None) => (Direction::Incoming, 0),
             Err(e) => {
                 eprintln!("capture error: {e}");
                 return ExitCode::FAILURE;
@@ -762,6 +751,26 @@ fn main() -> ExitCode {
         };
 
         let t = now();
+        // An outgoing frame counts only when it is UDP on a watched port and this host's
+        // own: a forwarded or stacked-device copy was already seen (`egress.rs`). The blind
+        // spot counters stay about incoming traffic, as they always were.
+        let ms = mono.elapsed().as_millis() as u64;
+        let n = match (dir, parse_ipv4_udp(&buf[..n])) {
+            (Direction::Incoming, Some(d)) => {
+                if args.ports.contains(&d.dst_port) || args.ports.contains(&d.src_port) {
+                    egress.note_incoming(d.payload, ms);
+                }
+                n
+            }
+            (Direction::Incoming, None) => n,
+            (Direction::Outgoing, Some(d))
+                if (args.ports.contains(&d.dst_port) || args.ports.contains(&d.src_port))
+                    && egress.accept_outgoing(d.payload, ms) =>
+            {
+                n
+            }
+            (Direction::Outgoing, _) => 0,
+        };
         if n > 0 {
             if parse_ipv4_udp(&buf[..n]).is_none() {
                 match classify_other(&buf[..n]) {
