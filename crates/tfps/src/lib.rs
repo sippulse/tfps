@@ -8,6 +8,7 @@
 //! The decision logic is not here: it lives in `tfps-core`, which does no I/O.
 
 pub mod apiban;
+pub mod capture;
 pub mod config;
 pub mod guard;
 pub mod manual_log;

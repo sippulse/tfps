@@ -10,6 +10,7 @@ pub mod anomaly;
 pub mod country;
 pub mod dialplan;
 pub mod disposition;
+pub mod egress;
 pub mod engine;
 pub mod ignore;
 pub mod net;
