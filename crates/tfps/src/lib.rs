@@ -12,6 +12,7 @@ pub mod capture;
 pub mod config;
 pub mod drops;
 pub mod guard;
+pub mod hep;
 pub mod manual_log;
 pub mod store;
 pub mod xdp;
