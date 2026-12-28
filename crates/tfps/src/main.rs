@@ -10,6 +10,7 @@
 //!
 //! Needs `CAP_NET_RAW` (capture), plus `CAP_BPF` and `CAP_NET_ADMIN` (XDP).
 
+use tfps::audit::{BlockRow, Pending};
 use tfps::capture::{self, Direction, Merge};
 use tfps::{apiban, config, hep, say, store, xdp};
 
@@ -386,6 +387,12 @@ fn main() -> ExitCode {
         config::Loaded::File(c, path) => {
             apply_config(&mut args, &c);
             say!("  configuration     : {}", path.display());
+            if c.apiban_key.is_some() && config::is_exposed(&path) {
+                eprintln!(
+                    "WARNING: {} holds the APIBAN key and others can read or change it; chmod 600 it",
+                    path.display()
+                );
+            }
             // File signatures are applied after the engine exists; kept here until then.
             extra_signatures = c.signatures.clone();
             extra_injection = c.injection.clone();
@@ -393,9 +400,11 @@ fn main() -> ExitCode {
         }
         config::Loaded::Absent => {}
         config::Loaded::Broken(e) => {
-            // Broken configuration ignored silently would make the operator believe they
-            // declared something that does not apply.
-            eprintln!("ALARM: invalid configuration, falling back to defaults — {e}");
+            // Defaults are not a safe substitute: they drop `ignoreip` and every other
+            // limit the operator set, and then block. Without TFPS the SIP service keeps
+            // working, and a unit that does not start is noticed.
+            eprintln!("ALARM: invalid configuration, not starting — {e}");
+            return ExitCode::from(2);
         }
     }
     let args = args;
@@ -793,11 +802,22 @@ fn main() -> ExitCode {
     let mut seen_ports: BTreeMap<u16, u64> = BTreeMap::new();
     // APIBAN on its own thread: HTTP never touches the packet path. It was the synchronous
     // `rest_get()` per INVITE that capped the 2023 TFPS at ~26 calls/s.
-    let apiban_rx = args.apiban_key.as_ref().map(|k| {
+    // Only when something will act on it: with no enforcer nobody reads the batches.
+    if args.apiban_key.is_some() && enforcer.is_none() {
+        say!("  APIBAN            : idle, nothing is being enforced");
+    }
+    let mut feed_queue: Vec<Ipv4Addr> = Vec::new();
+    let mut feed = apiban::InForce::new(APIBAN_RETENTION_SECS);
+    let mut feed_full_warned = false;
+    let apiban_key = args.apiban_key.as_ref().filter(|_| enforcer.is_some());
+    let apiban_rx = apiban_key.map(|k| {
         // Resume where the last run stopped. Without this the whole feed is refetched on
         // every restart — the module documents the resume, so not wiring it up would have
         // been a promise kept only in a comment.
-        let resume = db.as_ref().and_then(|s| s.meta_get(APIBAN_ID_KEY));
+        let resume = db
+            .as_ref()
+            .and_then(|s| s.meta_get(APIBAN_ID_KEY))
+            .filter(|id| apiban::is_valid_id(id));
         match &resume {
             Some(id) => say!("  APIBAN            : enabled, resuming from id {id}"),
             None => say!("  APIBAN            : enabled, first sync (whole feed)"),
@@ -837,7 +857,11 @@ fn main() -> ExitCode {
                 Ok(ips) => {
                     let (mut restored, mut failed) = (0u64, 0u64);
                     for ip in ips {
-                        if ignoreip.exempt(ip).is_some() || engine.is_known_peer(ip, start) {
+                        if ignoreip.exempt(ip).is_some()
+                            || engine.is_known_peer(ip, start)
+                            || !apiban::is_global(ip)
+                            || !feed.admit(ip, start.0)
+                        {
                             continue;
                         }
                         match e.block(ip, u64::from(APIBAN_RETENTION_SECS)) {
@@ -863,6 +887,8 @@ fn main() -> ExitCode {
         }
     }
 
+    let mut audit = Pending::default();
+    let mut map_full_warned = false;
     let mut nothing_seen_warned = false;
     let mut db = db;
     let mut last_checkpoint = start.0;
@@ -1016,6 +1042,7 @@ fn main() -> ExitCode {
                             // because an unreachable branch that says nothing is how this
                             // defect happened in the first place.
                             match enforcer.as_mut() {
+                                Some(e) if e.already_blocked(subject, args.block_ttl) => {}
                                 Some(e) => match e.block(subject, args.block_ttl) {
                                     Ok(()) => {
                                         // So the DROPPED lines that follow can say why.
@@ -1027,14 +1054,12 @@ fn main() -> ExitCode {
                                         // Durable audit: the operator must be able to
                                         // reconstruct the decision later, without relying
                                         // on the journal.
-                                        if let Some(s) = db.as_ref() {
-                                            if let Err(e) = s.log_block(t.0, subject, kind, detail)
-                                            {
-                                                eprintln!(
-                                                    "ALARM: blocked {subject} but could not record it: {e}"
-                                                );
-                                            }
-                                        }
+                                        audit.push(BlockRow {
+                                            ts: t.0,
+                                            ip: subject,
+                                            reason: kind.to_string(),
+                                            detail: detail.to_string(),
+                                        });
                                     }
                                     Err(err) => {
                                         eprintln!("ALARM: could not block {subject}: {err}")
@@ -1081,6 +1106,13 @@ fn main() -> ExitCode {
             }
         }
 
+        let rows = audit.due(t.0);
+        if let (false, Some(s)) = (rows.is_empty(), db.as_mut()) {
+            if let Err(e) = s.log_blocks(&rows) {
+                eprintln!("ALARM: blocks were placed but not recorded: {e}");
+            }
+        }
+
         // What the program dropped, as its drain thread reported it. Non-blocking, and
         // already rate-limited per source, so a blocked flood costs one line a minute.
         if let Some(e) = enforcer.as_ref() {
@@ -1091,23 +1123,37 @@ fn main() -> ExitCode {
 
         // APIBAN batches, if any. Non-blocking: it only drains what has already arrived.
         if let (Some(rx), Some(e)) = (apiban_rx.as_ref(), enforcer.as_mut()) {
-            while let Ok(batch) = rx.try_recv() {
-                // Persist the resume point before the addresses: refetching a batch is
-                // harmless, whereas losing the id means starting the feed over.
-                if let (Some(id), Some(s)) = (&batch.next_id, db.as_ref()) {
-                    if let Err(err) = s.meta_set(APIBAN_ID_KEY, id) {
-                        eprintln!("WARNING: could not persist the APIBAN resume point: {err}");
+            // A new page is taken only once the last one is fully applied.
+            if feed_queue.is_empty() {
+                if let Ok(batch) = rx.try_recv() {
+                    // Persist the resume point before the addresses: refetching a batch is
+                    // harmless, whereas losing the id means starting the feed over.
+                    if let (Some(id), Some(s)) = (&batch.next_id, db.as_ref()) {
+                        if let Err(err) = s.meta_set(APIBAN_ID_KEY, id) {
+                            eprintln!("WARNING: could not persist the APIBAN resume point: {err}");
+                        }
                     }
-                }
-                if let Some(s) = db.as_mut() {
-                    if let Err(err) = s.apiban_add(&batch.ips, t.0) {
-                        eprintln!("WARNING: could not persist the APIBAN batch: {err}");
+                    if let Some(s) = db.as_mut() {
+                        if let Err(err) = s.apiban_add(&batch.ips, t.0) {
+                            eprintln!("WARNING: could not persist the APIBAN batch: {err}");
+                        }
                     }
+                    feed_queue = batch.ips;
                 }
-                // No expiry: the APIBAN list is curated, and re-applying it hourly
-                // would only generate pointless writes.
+            }
+            if !feed_queue.is_empty() {
+                let rest = feed_queue.len().saturating_sub(apiban::APPLY_CHUNK);
+                let mut chunk = feed_queue.split_off(rest);
+                chunk.retain(|ip| feed.admit(*ip, t.0));
+                if feed.refused() > 0 && !feed_full_warned {
+                    eprintln!(
+                        "ALARM: APIBAN has {} addresses in force, the most it may hold; the rest are ignored",
+                        apiban::MAX_FEED
+                    );
+                    feed_full_warned = true;
+                }
                 let applied = apiban::apply(
-                    &batch.ips,
+                    &chunk,
                     |ip| ignoreip.exempt(ip).map(str::to_string),
                     |ip| engine.is_known_peer(ip, t),
                     |ip| {
@@ -1131,7 +1177,7 @@ fn main() -> ExitCode {
                     eprintln!(
                         "ALARM: {} of {} APIBAN addresses could not be blocked, first {first_ip}: {first_err}",
                         applied.failed.len(),
-                        batch.ips.len()
+                        chunk.len()
                     );
                 }
                 if applied.blocked > 0 {
@@ -1175,6 +1221,7 @@ fn main() -> ExitCode {
                 // A 90-day audit window for the block log, and the APIBAN retention prune;
                 // both apply whether or not behavioural detection is on.
                 s.prune_log(t.0.saturating_sub(90 * 24 * 3600));
+                s.cap_log(tfps::audit::MAX_ROWS);
                 // The manual-action record beside the database keeps the same window
                 // as the block log it complements.
                 let manual_dir =
@@ -1193,6 +1240,7 @@ fn main() -> ExitCode {
                     }
                 }
                 s.drops_prune(t.0.saturating_sub(90 * 24 * 3600));
+                s.cap_drops(tfps::audit::MAX_ROWS);
                 // Known-good peers persist in every mode — they are perimeter protection.
                 if let Err(e) = s.save_known_peers(engine.export_known_peers()) {
                     eprintln!("WARNING: could not persist known peers: {e}");
@@ -1233,9 +1281,27 @@ fn main() -> ExitCode {
         if t.0.saturating_sub(last_report) >= args.stats_every.max(1) as u32 {
             last_report = t.0;
             print_stats(&engine, &seen_ports, t, mode);
+            let skipped = audit.take_skipped();
+            if skipped > 0 {
+                eprintln!(
+                    "WARNING: {skipped} blocks were placed but left out of the block log — more \
+                     than {} in a minute, most likely spoofed sources",
+                    tfps::audit::MAX_ROWS_PER_MINUTE
+                );
+            }
             if let Some(e) = enforcer.as_ref() {
                 if e.has_own_counters() {
                     let c = e.counters();
+                    let in_map = e.blocked_count();
+                    let full = in_map >= xdp::MAX_BLOCKED / 10 * 9;
+                    if full && !map_full_warned {
+                        eprintln!(
+                            "ALARM: the block map holds {in_map} of {} sources; when it is full \
+                             the kernel evicts blocks before they expire",
+                            xdp::MAX_BLOCKED
+                        );
+                    }
+                    map_full_warned = full;
                     say!(
                         "    XDP: dropped={} seen={} expired={} reported={} lost={} in_map={} blocked_by_us={}",
                         c.dropped,
@@ -1243,7 +1309,7 @@ fn main() -> ExitCode {
                         c.expired,
                         c.reported,
                         c.lost,
-                        e.blocked_count(),
+                        in_map,
                         e.blocked_by_us
                     );
                     let (n, top) = e.dropped_sources(3);
@@ -1384,7 +1450,12 @@ fn enforcement_reason(
         Decision::Scanner { id } => Some(("scanner", Cow::Borrowed(id))),
         Decision::Injection { pattern } => Some(("injection", Cow::Borrowed(pattern))),
         Decision::Malformed { header } => Some(("ambiguous-header", Cow::Borrowed(header))),
-        Decision::AuthFailure { .. } => Some(("auth-failed", Cow::Borrowed("rejected"))),
+        Decision::AuthFailure { proven: true, .. } => {
+            Some(("auth-failed", Cow::Borrowed("rejected")))
+        }
+        Decision::AuthFailure { proven: false, .. } => {
+            Some(("auth-unproven", Cow::Borrowed("rejected")))
+        }
         Decision::RegScan { .. } => Some(("reg-scan", Cow::Borrowed("no-success"))),
         Decision::AuthAbuse { .. } => Some(("auth-volume", Cow::Borrowed("no-answer"))),
         Decision::Block {
@@ -1426,7 +1497,7 @@ fn report(dec: &Decision, peer: Ipv4Addr, verbose: bool) {
             // Always visible: a duplicate singleton header is a smuggling signal.
             say!("MALFORMED peer={peer} duplicate_header={header}")
         }
-        Decision::AuthFailure { failures } => {
+        Decision::AuthFailure { failures, .. } => {
             // Always visible: a run of rejected credentials is the precursor of Chain A.
             say!("AUTH FAILURES peer={peer} rejected_credentials_in_window={failures}")
         }

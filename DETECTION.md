@@ -259,9 +259,15 @@ constantly: `Via` carries `;branch=`, `User-Agent` strings contain hyphens, SDP 
 almost everything. Restricting to URIs is what keeps the false-positive rate at zero on
 real traffic.
 
+Not every pattern applies everywhere. `--`, `union` and `select` count only in the user part,
+because hosts carry them innocently (`xn--…`, `creditunion.example`), and the two words only
+as SQL: whole, next to a space, quote, `+`, `/`, `*` or parenthesis.
+
 `;` gets a special case: it is a legal SIP URI parameter separator (`;tag=`,
 `;transport=tcp`), so it counts **only inside the user part** — before the `@`. A
 Request-URI of `sip:a;drop@pbx.com` fires; `sip:200@pbx.com;transport=tcp` does not.
+The telephone parameters of RFC 3966, 4694 and 4904 (`;npdi`, `;rn=`, `;phone-context=`…)
+are allowed there.
 
 This is a *higher*-confidence signal than the user-agent list: a scanner can trivially
 forge a normal UA, but a real dialled destination does not carry a single quote or `--`.
@@ -305,6 +311,18 @@ which no response can still be matched). The entry is **claimed on the first mat
 response from the request's destination**, so a retransmitted `401` counts once and a
 forged response from another address is ignored.
 
+A `403` to a credentialed `REGISTER` counts too: some softswitches refuse a wrong password
+that way.
+
+#### Who really sent it
+
+A `401` proves that the softswitch answered, not who asked: over UDP the source may be
+spoofed. What a spoofer never has is the nonce in the challenge, because the challenge goes
+to the real owner of the address. So each peer's last 8 nonces are remembered, and a
+rejection counts as **proven** when its credential echoed one of them. Five proven ones are
+`auth-failed`. Five of any kind are `auth-unproven`, which is one-way evidence:
+`--no-enforce-one-way` reports it and does not block.
+
 #### The subject of the decision
 
 A request is judged on whoever **sent** it. A `401` is evidence about whoever is
@@ -314,6 +332,7 @@ block lands on the party being challenged — never on the softswitch for having
 | constant | value | basis |
 |---|---|---|
 | `AUTH_FAILURES_TO_BLOCK` | 5 | the `maxretry` default of the `fail2ban` Asterisk jail |
+| `AUTH_FAILURES_TOTAL_TO_BLOCK` | 20 | the same, whichever accounts they name; rotating accounts used to avoid the first |
 | `AUTH_FAILURE_WINDOW_SECS` | 600 | its `findtime` default — a decade of field use behind both |
 
 An accepted credential **clears that AOR's count**: someone who fixes a mistyped password is
@@ -514,7 +533,9 @@ minutes.
 | ceiling | value | behaviour on reaching it |
 |---|---|---|
 | pairs per peer | 50,000 | prune pairs unseen for over an hour; if still full, refuse the new pair and count `pairs_dropped` |
-| distinct peers | 10,000 | refuse the new peer and count `peers_dropped` |
+| distinct peers | 10,000 | evict the 156 least valuable and count `peers_dropped`: one-packet sources first, peers that echoed a nonce within the hour last, declared peers never |
+| feed addresses in force | 32,768 | ignore the rest and raise an alarm |
+| block log | 600 rows a minute, 500,000 in all | count what is left out; delete the oldest |
 
 The prune is the right shape for the attack: pairs seen once and never again — the exact
 signature of A-number rotation — fall out on their own, while legitimate pairs that come
@@ -537,7 +558,7 @@ Three decisions condemn the source (`main.rs:500`):
 | `Scanner` | `scanner` | the scanner id that matched |
 | `Injection` | `injection` | the pattern that matched |
 | `Malformed` | `ambiguous-header` | the duplicate singleton header |
-| `AuthFailure` | `auth-failed` | `rejected` |
+| `AuthFailure` | `auth-failed`, or `auth-unproven` when the source may be spoofed | `rejected` |
 | `RegScan` | `reg-scan` | `no-success` |
 | `AuthAbuse` | `auth-volume` | `no-answer` |
 

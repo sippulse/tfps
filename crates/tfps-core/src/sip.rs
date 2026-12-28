@@ -47,9 +47,7 @@ impl Method {
 pub struct Request<'a> {
     pub method: Method,
     /// Raw Request-URI, exactly as it arrived on the request line.
-    pub request_uri: &'a str,
-    /// User part of the Request-URI — the dialled number, still **not canonical**.
-    pub request_user: Option<&'a str>,
+    pub request_uri: Cow<'a, str>,
     pub via: Option<Cow<'a, str>>,
     pub from: Option<Cow<'a, str>>,
     pub to: Option<Cow<'a, str>>,
@@ -61,6 +59,8 @@ pub struct Request<'a> {
     /// carrying `Authorization` is a password attempt, whereas the `401` preceding it is
     /// just the normal challenge.
     pub authorization: Option<Cow<'a, str>>,
+    /// The other credential, when `Authorization` and `Proxy-Authorization` coexist.
+    pub second_authorization: Option<Cow<'a, str>>,
     /// A line continuation occurred and was joined into the header value (RFC 3261 §7.3.1).
     pub folded: bool,
     /// The first duplicated singleton header (From/To/Call-ID/CSeq/User-Agent/...); a
@@ -70,6 +70,18 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    /// User part of the Request-URI — the dialled number, still **not canonical**.
+    pub fn request_user(&self) -> Option<&str> {
+        uri_user(&self.request_uri)
+    }
+
+    /// The nonces of the credentials presented, at most one per authorization header.
+    pub fn nonces(&self) -> impl Iterator<Item = &str> {
+        [&self.authorization, &self.second_authorization]
+            .into_iter()
+            .filter_map(|h| h.as_deref().and_then(digest_nonce))
+    }
+
     /// User part of `From` — the A-number, an **unverified assertion** by the sender (see
     /// `CONTEXT.md`, entry "A-number").
     pub fn from_user(&self) -> Option<&str> {
@@ -108,18 +120,7 @@ impl<'a> Request<'a> {
 /// bracketed addr-spec is preferred, and the scheme is matched case-insensitively. Returns
 /// a slice into `value`.
 fn uri_user(value: &str) -> Option<&str> {
-    let v = value.trim_start();
-    let after_name = match v.strip_prefix('"') {
-        Some(rest) => match rest.find('"') {
-            Some(q) => &rest[q + 1..],
-            None => rest,
-        },
-        None => v,
-    };
-    let inner = match (after_name.find('<'), after_name.find('>')) {
-        (Some(a), Some(b)) if b > a => &after_name[a + 1..b],
-        _ => after_name,
-    };
+    let inner = addr_spec(value);
     let start = find_scheme(inner)?;
     let rest = &inner[start..];
     let end = rest.find('@').unwrap_or_else(|| {
@@ -131,6 +132,51 @@ fn uri_user(value: &str) -> Option<&str> {
         None
     } else {
         Some(user)
+    }
+}
+
+/// The part of a `From`/`To`-style value that holds the URI: the display name is skipped and
+/// the bracketed form preferred.
+///
+/// A quoted display name is free text the caller chose, and it may contain an **escaped**
+/// quote (`\\"`, RFC 3261 §25.1). Ending the name there would let the caller plant a URI of
+/// its own choosing in front of the real one.
+pub(crate) fn addr_spec(value: &str) -> &str {
+    let v = value.trim_start();
+    let after_name = match v.strip_prefix('"') {
+        Some(rest) => {
+            let mut escaped = false;
+            let close = rest.bytes().position(|b| {
+                let ends = b == b'"' && !escaped;
+                escaped = b == b'\\' && !escaped;
+                ends
+            });
+            close.map_or(rest, |q| &rest[q + 1..])
+        }
+        None => v,
+    };
+    match (after_name.find('<'), after_name.find('>')) {
+        (Some(a), Some(b)) if b > a => &after_name[a + 1..b],
+        _ => after_name,
+    }
+}
+
+/// The `nonce` of a digest challenge or credential. Quoted values may hold commas, and
+/// `cnonce` is a different parameter, so this walks the list instead of searching it.
+fn digest_nonce(value: &str) -> Option<&str> {
+    let (_scheme, mut rest) = value.trim().split_once([' ', '\t'])?;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        let (name, tail) = rest.split_once('=')?;
+        let tail = tail.trim_start();
+        let (v, next) = match tail.strip_prefix('"') {
+            Some(q) => q.split_once('"')?,
+            None => tail.split_at(tail.find(',').unwrap_or(tail.len())),
+        };
+        if name.trim().eq_ignore_ascii_case("nonce") {
+            return Some(v.trim());
+        }
+        rest = next;
     }
 }
 
@@ -182,19 +228,30 @@ fn header_is(name: &str, long: &str, compact: Option<&str>) -> bool {
 /// the request that provoked it**: a `401` only means "the credential was wrong" if the
 /// request it answers actually carried one. Without that pairing, the challenge every
 /// legitimate registration receives is indistinguishable from a failed password.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Response<'a> {
     pub status: u16,
-    pub call_id: Option<&'a str>,
+    pub call_id: Option<Cow<'a, str>>,
     /// Topmost `Via`, copied verbatim from the request by the responder.
-    pub via: Option<&'a str>,
-    pub cseq: Option<&'a str>,
+    pub via: Option<Cow<'a, str>>,
+    pub cseq: Option<Cow<'a, str>>,
+    /// `WWW-Authenticate`/`Proxy-Authenticate` values, at most `MAX_CHALLENGES`.
+    pub challenges: Vec<Cow<'a, str>>,
 }
+
+/// Challenges kept per response: one per digest algorithm offered is the normal reason for
+/// more than one, and the bound keeps a hostile message from allocating on demand.
+const MAX_CHALLENGES: usize = 4;
 
 impl<'a> Response<'a> {
     /// The `branch` of the topmost `Via` — the transaction identifier of RFC 3261 §17.1.3.
-    pub fn via_branch(&self) -> Option<&'a str> {
-        self.via.and_then(|v| param(v, "branch"))
+    pub fn via_branch(&self) -> Option<&str> {
+        self.via.as_deref().and_then(|v| param(v, "branch"))
+    }
+
+    /// The nonces the responder issued in this response.
+    pub fn nonces(&self) -> impl Iterator<Item = &str> {
+        self.challenges.iter().filter_map(|c| digest_nonce(c))
     }
 
     /// Is this a **digest challenge** — `401` from a registrar, `407` from a proxy?
@@ -264,87 +321,168 @@ pub enum Message<'a> {
 }
 
 /// Parses a SIP datagram, request or response.
+///
+/// It is as **tolerant** as the stacks behind it. Whatever they accept and this rejects is
+/// a message no rule ever judges, so strictness here is not caution, it is a way around the
+/// perimeter.
 pub fn parse(buf: &[u8]) -> Option<Message<'_>> {
     // Keepalive first: the most frequent case and the cheapest to recognise.
-    if buf.len() <= 4 && !buf.is_empty() && buf.iter().all(|b| matches!(b, b'\r' | b'\n')) {
-        return Some(Message::Keepalive);
+    let msg = skip_leading_crlf(buf);
+    if msg.is_empty() {
+        return (!buf.is_empty()).then_some(Message::Keepalive);
     }
-    let text = core::str::from_utf8(buf).ok()?;
-    if text.starts_with("SIP/") {
-        return parse_response(text).map(Message::Response);
+    if msg.len() >= 4 && msg[..4].eq_ignore_ascii_case(b"SIP/") {
+        return parse_response(msg).map(Message::Response);
     }
-    parse_request(buf).map(|r| Message::Request(Box::new(r)))
+    parse_request(msg).map(|r| Message::Request(Box::new(r)))
 }
 
-fn parse_response(text: &str) -> Option<Response<'_>> {
-    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
-    let status_line = lines.next()?;
-    let mut parts = status_line.split(' ');
-    let _version = parts.next()?;
-    let status: u16 = parts.next()?.parse().ok()?;
+/// RFC 3261 §7.5: a receiver ignores any CRLF before the start line.
+fn skip_leading_crlf(buf: &[u8]) -> &[u8] {
+    let n = buf
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
+    &buf[n..]
+}
 
-    let (mut call_id, mut via, mut cseq) = (None, None, None);
+/// Lines ended by LF, with or without a CR before it.
+fn lines(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    buf.split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
+/// A header's bytes as text. Bytes that are not UTF-8 are read as Latin-1: every byte keeps
+/// a distinct character, so two different values never collapse into one, and a stray byte
+/// never makes the message unreadable.
+fn text(raw: &[u8]) -> Cow<'_, str> {
+    match core::str::from_utf8(raw) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(raw.iter().map(|b| *b as char).collect()),
+    }
+}
+
+/// Splits a header line at its colon. `None` when it has none or the name is not text.
+fn header(line: &[u8]) -> Option<(&str, Cow<'_, str>)> {
+    let colon = line.iter().position(|b| *b == b':')?;
+    let name = core::str::from_utf8(line[..colon].trim_ascii()).ok()?;
+    Some((name, text(line[colon + 1..].trim_ascii())))
+}
+
+fn is_folded(line: &[u8]) -> bool {
+    matches!(line.first(), Some(b' ' | b'\t'))
+}
+
+fn parse_response(buf: &[u8]) -> Option<Response<'_>> {
+    let mut lines = lines(buf);
+    let mut parts = lines
+        .next()?
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .filter(|p| !p.is_empty());
+    let _version = parts.next()?;
+    let status: u16 = core::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+
+    #[derive(Clone, Copy)]
+    enum Last {
+        Via,
+        CallId,
+        CSeq,
+        Challenge,
+    }
+    let mut last: Option<Last> = None;
+    let mut res = Response {
+        status,
+        call_id: None,
+        via: None,
+        cseq: None,
+        challenges: Vec::new(),
+    };
     for line in lines {
         if line.is_empty() {
             break;
         }
-        // Responses are not used to judge a caller, but they gate auth/completion state.
-        // A folded or duplicated transaction header is ambiguous; ignore the whole response
-        // rather than let a forged copy move state. Multiple Via is legal; keep the topmost.
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return None;
+        // A responder copies the request's transaction headers verbatim, folds included, so
+        // a folded response is unfolded exactly as the request was. Discarding it let a
+        // sender hide its own rejections by folding a header.
+        if is_folded(line) {
+            let part = text(line.trim_ascii());
+            match last {
+                Some(Last::Via) => append(&mut res.via, &part),
+                Some(Last::CallId) => append(&mut res.call_id, &part),
+                Some(Last::CSeq) => append(&mut res.cseq, &part),
+                Some(Last::Challenge) => {
+                    if let Some(c) = res.challenges.last_mut() {
+                        *c = Cow::Owned(format!("{c} {part}"));
+                    }
+                }
+                None => {}
+            }
+            continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
+        last = None;
+        let Some((name, value)) = header(line) else {
             continue;
         };
-        let (name, value) = (name.trim(), value.trim());
-        if via.is_none() && header_is(name, "Via", Some("v")) {
-            via = Some(value);
+        // Multiple Via is legal; keep the topmost. A duplicated Call-ID or CSeq is
+        // ambiguous: ignore the response rather than let a forged copy move state.
+        if header_is(name, "Via", Some("v")) {
+            if res.via.is_none() {
+                res.via = Some(value);
+                last = Some(Last::Via);
+            }
         } else if header_is(name, "Call-ID", Some("i")) {
-            if call_id.is_some() {
+            if res.call_id.is_some() {
                 return None;
             }
-            call_id = Some(value);
+            res.call_id = Some(value);
+            last = Some(Last::CallId);
         } else if header_is(name, "CSeq", None) {
-            if cseq.is_some() {
+            if res.cseq.is_some() {
                 return None;
             }
-            cseq = Some(value);
+            res.cseq = Some(value);
+            last = Some(Last::CSeq);
+        } else if (header_is(name, "WWW-Authenticate", None)
+            || header_is(name, "Proxy-Authenticate", None))
+            && res.challenges.len() < MAX_CHALLENGES
+        {
+            res.challenges.push(value);
+            last = Some(Last::Challenge);
         }
     }
-    Some(Response {
-        status,
-        call_id,
-        via,
-        cseq,
-    })
+    Some(res)
 }
 
-/// Parses a SIP datagram.
+/// Parses a SIP request.
 ///
-/// Returns `None` when the buffer is not UTF-8 or does not start with a plausible request
-/// line. **That is not a system error and never a reason to block** — `SPEC.md` §4:
-/// whatever cannot be interpreted falls out of scope and passes.
+/// Returns `None` when the buffer does not start with a plausible request line. **That is
+/// not a system error and never a reason to block** — `SPEC.md` §4: whatever cannot be
+/// interpreted falls out of scope and passes.
+///
+/// Only the headers are read. The body may hold any bytes at all.
 pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
-    // SIP headers are ASCII in practice. A non-UTF-8 payload is junk or is not SIP; the
-    // handling is the same either way: not this system's business.
-    let text = core::str::from_utf8(buf).ok()?;
+    let mut lines = lines(skip_leading_crlf(buf));
+    let request_line = lines.next()?.trim_ascii();
 
-    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
-    let request_line = lines.next()?;
-
-    let mut parts = request_line.split(' ');
-    let method = Method::from_token(parts.next()?);
-    let request_uri = parts.next()?;
-    let version = parts.next()?;
-    if !version.starts_with("SIP/") {
+    // First token, last token, and whatever sits between them is the Request-URI. An attack
+    // URI may itself contain spaces (`sip:1 union select@pbx`), and splitting on every space
+    // would read its second word as the version and let the message through unjudged.
+    let ws = |b: &u8| matches!(b, b' ' | b'\t');
+    let first = request_line.iter().position(ws)?;
+    let last_ws = request_line.iter().rposition(ws)?;
+    let version = &request_line[last_ws + 1..];
+    if version.len() < 4 || !version[..4].eq_ignore_ascii_case(b"SIP/") {
+        return None;
+    }
+    let method = Method::from_token(core::str::from_utf8(&request_line[..first]).ok()?);
+    let uri = request_line.get(first..last_ws)?.trim_ascii();
+    if uri.is_empty() {
         return None;
     }
 
     let mut req = Request {
         method,
-        request_uri,
-        request_user: uri_user(request_uri),
+        request_uri: text(uri),
         via: None,
         from: None,
         to: None,
@@ -353,6 +491,7 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         user_agent: None,
         p_asserted_identity: None,
         authorization: None,
+        second_authorization: None,
         folded: false,
         duplicate: None,
     };
@@ -367,6 +506,7 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         UserAgent,
         PAsserted,
         Authorization,
+        SecondAuthorization,
     }
 
     let mut last: Option<Last> = None;
@@ -376,9 +516,9 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         if line.is_empty() {
             break; // end of headers; the body (SDP) is irrelevant
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if is_folded(line) {
             req.folded = true;
-            let part = line.trim();
+            let part = &text(line.trim_ascii());
             match last {
                 Some(Last::Via) => append(&mut req.via, part),
                 Some(Last::From) => append(&mut req.from, part),
@@ -388,22 +528,21 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
                 Some(Last::UserAgent) => append(&mut req.user_agent, part),
                 Some(Last::PAsserted) => append(&mut req.p_asserted_identity, part),
                 Some(Last::Authorization) => append(&mut req.authorization, part),
+                Some(Last::SecondAuthorization) => append(&mut req.second_authorization, part),
                 None => {}
             }
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
+        let Some((name, value)) = header(line) else {
             last = None;
             continue;
         };
-        let name = name.trim();
-        let value = value.trim();
 
         // Only the topmost Via matters: it is what the response reuses. A second Via is
         // legal (proxies append them), so it is ignored rather than called ambiguous.
         if header_is(name, "Via", Some("v")) {
             if req.via.is_none() {
-                req.via = Some(Cow::Borrowed(value));
+                req.via = Some(value);
                 last = Some(Last::Via);
             } else {
                 last = None; // a continuation of the ignored Via is not the topmost one
@@ -435,13 +574,13 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
                 Last::CSeq => &mut req.cseq,
                 Last::UserAgent => &mut req.user_agent,
                 Last::PAsserted => &mut req.p_asserted_identity,
-                Last::Via | Last::Authorization => unreachable!(),
+                Last::Via | Last::Authorization | Last::SecondAuthorization => unreachable!(),
             };
             if slot.is_some() {
                 req.duplicate.get_or_insert(label);
                 last = None;
             } else {
-                *slot = Some(Cow::Borrowed(value));
+                *slot = Some(value);
                 last = Some(kind);
             }
             continue;
@@ -458,13 +597,18 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
                     req.duplicate.get_or_insert(label);
                     last = None;
                 }
+                // Authorization and Proxy-Authorization are different credentials and may
+                // legitimately coexist, so the second is kept beside the first.
+                Some(_) if req.second_authorization.is_none() => {
+                    req.second_authorization = Some(value);
+                    last = Some(Last::SecondAuthorization);
+                }
                 Some(_) => {
-                    // Authorization and Proxy-Authorization are different credentials and
-                    // may legitimately coexist; the first is enough for presence.
+                    req.duplicate.get_or_insert(label);
                     last = None;
                 }
                 None if req.authorization.is_none() => {
-                    req.authorization = Some(Cow::Borrowed(value));
+                    req.authorization = Some(value);
                     auth_name = Some(label);
                     last = Some(Last::Authorization);
                 }
@@ -515,7 +659,7 @@ mod tests {
     fn extracts_the_fields_of_an_invite() {
         let r = parse_request(INVITE.as_bytes()).expect("must parse");
         assert_eq!(r.method, Method::Invite);
-        assert_eq!(r.request_user, Some("9011252612345678"));
+        assert_eq!(r.request_user(), Some("9011252612345678"));
         assert_eq!(r.from_user(), Some("200"));
         assert_eq!(r.from_tag(), Some("1928301774"));
         assert_eq!(r.via_branch(), Some("z9hG4bK776asdhds"));
@@ -625,13 +769,95 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_or_duplicate_response_is_ignored() {
-        // Folding or duplicating a transaction header in a response is ambiguous; ignore
-        // the response rather than let a forged copy move auth/completion state.
-        let folded = "SIP/2.0 200 OK\r\nVia:\r\n z9hG4bK1\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\r\n";
+    fn a_duplicate_response_header_is_ignored() {
         let duplicate = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP x;branch=z\r\nCall-ID: a\r\nCall-ID: b\r\nCSeq: 1 INVITE\r\n\r\n";
-        assert!(parse(folded.as_bytes()).is_none());
         assert!(parse(duplicate.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_folded_response_pairs_with_the_request_it_echoes() {
+        let via = "Via: SIP/2.0/UDP x\r\n ;branch=z9hG4bK1\r\nFrom: <sip:1@x>\r\n ;tag=t\r\n";
+        let q = format!("REGISTER sip:x SIP/2.0\r\n{via}CSeq: 1 REGISTER\r\n\r\n");
+        let a = format!("SIP/2.0 401 No\r\n{via}CSeq: 1 REGISTER\r\n\r\n");
+        let q = parse_request(q.as_bytes()).unwrap();
+        let Some(Message::Response(a)) = parse(a.as_bytes()) else {
+            panic!("a folded response must parse");
+        };
+        assert_eq!(q.via_branch(), Some("z9hG4bK1"));
+        assert_eq!(a.via_branch(), q.via_branch());
+    }
+
+    #[test]
+    fn what_a_softswitch_tolerates_is_still_parsed() {
+        let tail = "\r\nTo: <sip:1001@pbx>\r\n\r\n";
+        let mut cases: Vec<Vec<u8>> = [
+            "REGISTER sip:pbx SIP/2.0",
+            "\r\n\r\nREGISTER sip:pbx SIP/2.0",
+            "REGISTER  sip:pbx   SIP/2.0",
+            "REGISTER\tsip:pbx SIP/2.0",
+            "REGISTER sip:pbx sip/2.0",
+            "REGISTER sip:pbx SIP/2.0 ",
+            "REGISTER sip:pbx SIP/2.0\r\nX-Any: \u{e9}",
+        ]
+        .iter()
+        .map(|l| format!("{l}{tail}").into_bytes())
+        .collect();
+        // Bytes that are not UTF-8, in the body and in an unrelated header.
+        let mut body = cases[0].clone();
+        body.push(0xff);
+        cases.push(body);
+        let mut head = b"REGISTER sip:pbx SIP/2.0\r\nX-Any: \xff".to_vec();
+        head.extend_from_slice(tail.as_bytes());
+        cases.push(head);
+        for c in cases {
+            let shown = String::from_utf8_lossy(&c).into_owned();
+            let Some(Message::Request(r)) = parse(&c) else {
+                panic!("not parsed: {shown:?}");
+            };
+            assert_eq!(r.method, Method::Register, "{shown:?}");
+            assert_eq!(r.to_user(), Some("1001"), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_stay_distinct() {
+        let user = |b: u8| {
+            let mut m = b"REGISTER sip:pbx SIP/2.0\r\nTo: <sip:100".to_vec();
+            m.push(b);
+            m.extend_from_slice(b"@pbx>\r\n\r\n");
+            parse_request(&m).unwrap().to_user().map(str::to_string)
+        };
+        assert!(user(0xfe).is_some());
+        assert_ne!(user(0xfe), user(0xff));
+    }
+
+    #[test]
+    fn a_request_uri_with_spaces_is_read_whole() {
+        let r = parse_request(b"INVITE sip:1 union select@pbx SIP/2.0\r\n\r\n").unwrap();
+        assert_eq!(r.request_uri, "sip:1 union select@pbx");
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_the_display_name() {
+        let msg = b"REGISTER sip:pbx SIP/2.0\r\nTo: \"a\\\" <sip:fake@x>\" <sip:1001@pbx>\r\n\r\n";
+        assert_eq!(parse_request(msg).unwrap().to_user(), Some("1001"));
+    }
+
+    #[test]
+    fn the_nonce_is_not_confused_with_its_neighbours() {
+        for (v, want) in [
+            (
+                "Digest realm=\"a, nonce=b\", cnonce=\"c\", nonce=\"n1\"",
+                Some("n1"),
+            ),
+            ("Digest nonce=n2,realm=\"x\"", Some("n2")),
+            ("Digest NONCE = \"n3\"", Some("n3")),
+            ("Digest realm=\"x\"", None),
+            ("Digest", None),
+            ("Digest nonce=\"open", None),
+        ] {
+            assert_eq!(digest_nonce(v), want, "{v}");
+        }
     }
 
     #[test]
@@ -648,7 +874,7 @@ mod tests {
     fn tel_uri_without_an_at_sign() {
         let msg = "INVITE tel:+5511999998888 SIP/2.0\r\n\r\n";
         let r = parse_request(msg.as_bytes()).unwrap();
-        assert_eq!(r.request_user, Some("+5511999998888"));
+        assert_eq!(r.request_user(), Some("+5511999998888"));
     }
 
     #[test]
@@ -662,7 +888,7 @@ mod tests {
         match parse(msg.as_bytes()).expect("must parse") {
             Message::Response(r) => {
                 assert_eq!(r.status, 200);
-                assert_eq!(r.call_id, Some("abc-123"));
+                assert_eq!(r.call_id.as_deref(), Some("abc-123"));
             }
             other => panic!("expected a response, got {other:?}"),
         }

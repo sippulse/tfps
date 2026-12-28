@@ -428,6 +428,46 @@ impl Store {
             .map_err(|e| format!("writing block_log for {ip}: {e}"))
     }
 
+    /// Records a batch of blocks in one transaction.
+    pub fn log_blocks(&mut self, rows: &[crate::audit::BlockRow]) -> Result<(), String> {
+        let fail = |e: rusqlite::Error| format!("writing {} block_log rows: {e}", rows.len());
+        let tx = self.conn.transaction().map_err(fail)?;
+        {
+            let mut st = tx
+                .prepare_cached(
+                    "INSERT INTO block_log (ts, ip, reason, detail) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(fail)?;
+            for r in rows {
+                st.execute(params![r.ts, r.ip.to_string(), r.reason, r.detail])
+                    .map_err(fail)?;
+            }
+        }
+        tx.commit().map_err(fail)
+    }
+
+    /// Keeps the `max` most recently dropped sources, for the same reason as `cap_log`.
+    pub fn cap_drops(&self, max: u32) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM drop_log WHERE ip IN \
+                 (SELECT ip FROM drop_log ORDER BY last_ts DESC LIMIT -1 OFFSET ?1)",
+                params![max],
+            )
+            .unwrap_or(0)
+    }
+
+    /// Keeps the newest `max` audit rows. Age alone does not bound a table that a flood of
+    /// spoofed sources can write to.
+    pub fn cap_log(&self, max: u32) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM block_log WHERE rowid <= (SELECT MAX(rowid) FROM block_log) - ?1",
+                params![max],
+            )
+            .unwrap_or(0)
+    }
+
     /// Deletes old audit rows. Without this the file grows forever — which is what
     /// produced the 477 MB `/var/log/opensips.log` that `fail2ban` scans line by line.
     pub fn prune_log(&self, older_than: u32) -> usize {

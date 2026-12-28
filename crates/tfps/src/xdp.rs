@@ -183,7 +183,7 @@ impl Enforcer {
         if !obj.exists() {
             return Err(format!(
                 "BPF object not found at {}. Build it with: \
-                 clang -O2 -g -target bpf -c ebpf/tfps_xdp.c -o {}",
+                 clang -O2 -g -mcpu=v3 -target bpf -c ebpf/tfps_xdp.c -o {}",
                 obj.display(),
                 obj.display()
             ));
@@ -270,10 +270,16 @@ impl Enforcer {
             return Err("monotonic clock unavailable; refusing a block with a broken TTL".into());
         }
         let until = if ttl_secs == 0 {
-            0u64
+            u64::MAX
         } else {
             now.saturating_add(ttl_secs.saturating_mul(1_000_000_000))
         };
+        // Never shorten a block already in force: an hour for a verdict must not replace the
+        // seven days of the feed, nor a manual ban with no expiry.
+        if self.expiry(ip).is_some_and(|e| e == 0 || e >= until) {
+            return Ok(());
+        }
+        let until = if ttl_secs == 0 { 0 } else { until };
         let result = match &mut self.backend {
             Backend::Shared { map } => {
                 // The pinned map's convention: IP as a **big-endian** number. Determined
@@ -297,6 +303,32 @@ impl Enforcer {
         result
     }
 
+    /// When the block on `ip` expires, as the map holds it. `Some(0)` is never.
+    fn expiry(&self, ip: Ipv4Addr) -> Option<u64> {
+        match &self.backend {
+            Backend::Shared { map } => map.get(&u32::from_be_bytes(ip.octets()), 0).ok(),
+            Backend::Own { bpf } => {
+                let map = BpfHashMap::<_, u32, u64>::try_from(bpf.map("blocked")?).ok()?;
+                map.get(&u32::from_ne_bytes(ip.octets()), 0).ok()
+            }
+        }
+    }
+
+    /// Is `ip` already blocked for about `ttl_secs` or longer?
+    ///
+    /// Packets queued before a block took effect are judged after it. They say nothing new,
+    /// and acting on each would write one audit row per packet of a flood.
+    pub fn already_blocked(&self, ip: Ipv4Addr, ttl_secs: u64) -> bool {
+        const SLACK_SECS: u64 = 5;
+        let wanted = monotonic_ns().saturating_add(
+            ttl_secs
+                .saturating_sub(SLACK_SECS)
+                .saturating_mul(1_000_000_000),
+        );
+        self.expiry(ip)
+            .is_some_and(|e| e == 0 || (ttl_secs != 0 && e >= wanted))
+    }
+
     /// Shared mode uses another product's program, whose counters have their own
     /// semantics. Returning zeros there would be a false report.
     pub fn has_own_counters(&self) -> bool {
@@ -316,7 +348,7 @@ impl Enforcer {
         Counters::read(&arr)
     }
 
-    /// How many sources are condemned right now.
+    /// How many sources are condemned right now. The own map holds at most `MAX_BLOCKED`.
     pub fn blocked_count(&self) -> usize {
         match &self.backend {
             Backend::Shared { map } => map.keys().count(),
@@ -488,9 +520,10 @@ impl DropSensor {
     /// quietly fails leaves the report at the sample's count, which is the defect
     /// this method exists to remove.
     fn sync(&self) {
-        let now = monotonic_ns();
         let mut ledger = lock_ledger(&self.ledger);
         for entry in self.windows.iter() {
+            // Read after the entry, so an event with a later timestamp has a later count.
+            let now = monotonic_ns();
             match entry {
                 Ok((key, value)) => match parse_window_drops(&value) {
                     // The key is the raw `ip->saddr`, the same encoding as `blocked`.
@@ -542,17 +575,18 @@ impl DropSensor {
     }
 }
 
+/// Capacity of the `blocked` map, as `ebpf/tfps_xdp.c` declares it.
+pub const MAX_BLOCKED: usize = 65_536;
+
 /// `CLOCK_MONOTONIC` nanoseconds, to match `bpf_ktime_get_ns()` in the kernel.
 ///
-/// Read from `/proc/uptime` to avoid needing `unsafe` or `libc` directly — 10 ms precision
-/// is irrelevant for TTLs measured in minutes.
+/// Not `/proc/uptime`: that one keeps counting while the host is suspended and the kernel
+/// clock does not, so every block outlived its TTL by the time spent suspended.
 pub fn monotonic_ns() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().map(str::to_string))
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|secs| (secs * 1_000_000_000.0) as u64)
-        .unwrap_or(0)
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(t.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 /// The live block map, opened from **outside** the running daemon — what `tfps_ctl`
@@ -763,10 +797,9 @@ mod tests {
 
     #[test]
     fn monotonic_is_readable_and_nonzero() {
-        // If `/proc/uptime` is missing, the TTL becomes a small absolute value and
-        // everything would expire at once — worth asserting the read works here.
         let a = monotonic_ns();
-        assert!(a > 0, "could not read /proc/uptime");
+        assert!(a > 0);
+        assert!(monotonic_ns() >= a);
     }
 
     #[test]

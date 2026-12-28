@@ -144,7 +144,9 @@ its next packets die at XDP and vanish from the capture.
   `INVITE`). This catches the self-identifying research scanners the user-agent list misses —
   Censys announces itself as `censysinspect@censys.io`, and there are Shodan, LeakIX and the
   rest, plus tool/service domains like `sip5060.net`. A real caller is never `@censys.io`.
-  Extend the built-in list with `scanners` in the config.
+  Only the URI is read, as whole words, never the display name: whoever places a call picks
+  the caller name, and the source blocked would be the carrier's trunk. Extend the built-in
+  list with `scanners` in the config.
 - **Registration scanning** — a source that probes **many different extensions** with
   `REGISTER` and **completes none** (no `2xx`). This catches extension enumeration and the
   no-credential probing the failed-auth rule can't see: the attacker spreads a few tries per
@@ -464,7 +466,7 @@ why).
 | `--learn-days N` | days observing before the behavioural layer acts (default `30`) |
 | `--active` | skip the learning period |
 | `--no-enforce` | observe only, do not touch XDP |
-| `--no-enforce-one-way` | report user-agent, scanner, injection, duplicate-header, registration-scan and auth-volume evidence, but do not block it (spoofable source); response-based auth failures and APIBAN still enforce |
+| `--no-enforce-one-way` | report user-agent, scanner, injection, duplicate-header, registration-scan, auth-volume and `auth-unproven` evidence, but do not block it (spoofable source); `auth-failed`, whose source echoed a nonce sent to it, and APIBAN still enforce |
 | `--enforce-one-way` | override a config file that set `no_enforce_one_way: true` |
 | `--enforce-behavioural` | enforce a behavioural `Block` by writing the source into XDP for `block_ttl` (requires `--behavioural`) |
 | `--no-enforce-behavioural` | report behavioural verdicts only (default) |
@@ -473,7 +475,7 @@ why).
 | `--hep-send HOST:PORT` | send a HEP v3 copy of every SIP message to an external collector |
 | `--hep-transport udp\|tcp` | how the copies reach the collector: `udp` (default) drops a copy rather than stall capture; `tcp` keeps the feed whole and reconnects after a collector restart |
 | `--hep-agent-id N` | the capture agent id in each HEP packet (default `2033`) |
-| `--hep-auth-file PATH` | the shared secret the collector expects; a world-readable file is refused |
+| `--hep-auth-file PATH` | the shared secret the collector expects; a file its group or the world can access is refused |
 | `--hep-auth-mode plain\|hmac` | how the secret travels: `hmac` (default) signs every packet with a per-message token the collector verifies and cannot be replayed; `plain` sends the key verbatim, which a stock Homer expects |
 | `-v` / `--debug-unparsed` | verbose; show payloads that failed to parse |
 

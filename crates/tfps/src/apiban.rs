@@ -10,8 +10,8 @@
 //! The product is **complete without this**. It is optional, and the only configuration
 //! field that enables it is the key.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
-
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use tfps_core::disposition::{gate, Gate};
@@ -20,8 +20,80 @@ use tfps_core::disposition::{gate, Gate};
 /// appeared since the previous one.
 const POLL_SECS: u64 = 300;
 
-/// Ceiling of addresses per response, so an anomalous feed cannot fill the map at once.
+/// Pause between pages of a feed that has more to give.
+const PAGE_SECS: u64 = 2;
+
+/// Ceiling of addresses per response.
 const MAX_PER_FETCH: usize = 5_000;
+
+/// Ceiling of feed addresses in force at once: half the block map. The map evicts its least
+/// recently used entry when full, so a feed allowed to fill it would push out the blocks
+/// this host placed on its own evidence.
+pub const MAX_FEED: usize = crate::xdp::MAX_BLOCKED / 2;
+
+/// Addresses applied per turn of the packet loop, so a full page never holds it up.
+pub const APPLY_CHUNK: usize = 250;
+
+/// The feed addresses in force, bounded at [`MAX_FEED`].
+#[derive(Debug)]
+pub struct InForce {
+    ttl: u32,
+    since: HashMap<Ipv4Addr, u32>,
+    refused: u64,
+}
+
+impl InForce {
+    pub fn new(ttl: u32) -> Self {
+        Self {
+            ttl,
+            since: HashMap::new(),
+            refused: 0,
+        }
+    }
+
+    /// Makes room for `ip`, or refuses it when the ceiling is reached.
+    pub fn admit(&mut self, ip: Ipv4Addr, now: u32) -> bool {
+        if self.since.len() >= MAX_FEED && !self.since.contains_key(&ip) {
+            // A pass over the table, at most once per second's worth of refusals.
+            if self.refused.is_multiple_of(APPLY_CHUNK as u64) {
+                let ttl = self.ttl;
+                self.since.retain(|_, t| now.saturating_sub(*t) < ttl);
+            }
+            if self.since.len() >= MAX_FEED {
+                self.refused += 1;
+                return false;
+            }
+        }
+        self.since.insert(ip, now);
+        true
+    }
+
+    /// Addresses refused since the start.
+    pub fn refused(&self) -> u64 {
+        self.refused
+    }
+}
+
+/// Can this address be the source of an attack from the Internet? A feed that lists a
+/// private, loopback or multicast address is wrong, and blocking it could cut off the
+/// operator's own network.
+pub fn is_global(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19)))
+}
+
+/// A feed ID is a number. It goes into the next URL, the database and the journal.
+pub fn is_valid_id(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// A batch of addresses to condemn, plus the ID to resume from.
 #[derive(Debug, Default)]
@@ -83,23 +155,26 @@ where
 /// `start_id` comes from what was persisted: resuming from the last ID avoids re-downloading
 /// the whole list on every restart.
 pub fn spawn(key: String, start_id: Option<String>) -> Receiver<Batch> {
-    let (tx, rx) = mpsc::channel();
+    // One batch waiting at most: a reader that falls behind stops the fetching.
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut id = start_id.unwrap_or_else(|| "100".to_string());
         loop {
             match fetch(&key, &id) {
                 Ok(b) => {
+                    // Another page only when this one had addresses **and** moved the
+                    // cursor. Addresses without a usable ID used to be fetched again at
+                    // once, forever.
+                    let advanced = b.next_id.as_ref().is_some_and(|next| *next != id);
+                    let more = advanced && !b.ips.is_empty();
                     if let Some(next) = b.next_id.clone() {
                         id = next;
                     }
-                    let vazio = b.ips.is_empty();
                     if tx.send(b).is_err() {
                         return; // the main process is gone
                     }
-                    if vazio {
-                        std::thread::sleep(Duration::from_secs(POLL_SECS));
-                    }
-                    // On a full batch, fetch again immediately: the feed pages by ID.
+                    let pause = if more { PAGE_SECS } else { POLL_SECS };
+                    std::thread::sleep(Duration::from_secs(pause));
                 }
                 Err(e) => {
                     // A network failure is not fatal and must not be silent.
@@ -210,8 +285,8 @@ impl ureq::unversioned::resolver::Resolver for MuslSafeResolver {
 
 /// A minimal DNS A-record client, so resolution never touches `getaddrinfo`.
 mod dns {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-    use std::time::Duration;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::time::{Duration, Instant};
 
     /// Real nameservers, skipping the systemd-resolved stub the C library cannot use, with
     /// public fallbacks so a broken `resolv.conf` still resolves.
@@ -246,8 +321,57 @@ mod dns {
 
     /// Looks up the first IPv4 for `host`, trying each nameserver until one answers.
     pub fn resolve_a(host: &str, timeout: Duration) -> Option<Ipv4Addr> {
+        for ns in nameservers() {
+            let q = query(random_id(), host)?;
+            let any: SocketAddr = if ns.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let Ok(sock) = UdpSocket::bind(any) else {
+                continue;
+            };
+            // Connected: the kernel discards whatever does not come from the nameserver.
+            if sock.connect((ns, 53)).is_err() || sock.send(&q).is_err() {
+                continue;
+            }
+            let deadline = Instant::now() + timeout;
+            let mut buf = [0u8; 512];
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || sock.set_read_timeout(Some(left)).is_err() {
+                    break;
+                }
+                let Ok(n) = sock.recv(&mut buf) else {
+                    break;
+                };
+                // Something else than the answer to this question is not a reason to stop
+                // waiting for it.
+                if !answers(&buf[..n], &q) {
+                    continue;
+                }
+                match first_a(&buf[..n]) {
+                    Some(ip) => return Some(ip),
+                    None => break,
+                }
+            }
+        }
+        None
+    }
+
+    /// Unpredictable without a dependency: the standard hasher is keyed by the system's
+    /// random source.
+    fn random_id() -> u16 {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish() as u16
+    }
+
+    fn query(id: u16, host: &str) -> Option<Vec<u8>> {
         let mut q: Vec<u8> = Vec::with_capacity(64);
-        q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        q.extend_from_slice(&id.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
         for label in host.split('.').filter(|l| !l.is_empty()) {
             if label.len() > 63 {
                 return None;
@@ -256,24 +380,16 @@ mod dns {
             q.extend_from_slice(label.as_bytes());
         }
         q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]); // end, type A, class IN
+        Some(q)
+    }
 
-        for ns in nameservers() {
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-                continue;
-            };
-            let _ = sock.set_read_timeout(Some(timeout));
-            if sock.send_to(&q, SocketAddr::new(ns, 53)).is_err() {
-                continue;
-            }
-            let mut buf = [0u8; 512];
-            let Ok(n) = sock.recv(&mut buf) else {
-                continue;
-            };
-            if let Some(ip) = first_a(&buf[..n]) {
-                return Some(ip);
-            }
-        }
-        None
+    /// Is `msg` a response to `q`: same ID, and the same question echoed back?
+    fn answers(msg: &[u8], q: &[u8]) -> bool {
+        msg.len() >= q.len()
+            && msg[..2] == q[..2]
+            && msg[2] & 0x80 != 0
+            && msg[4..6] == q[4..6]
+            && msg[12..q.len()].eq_ignore_ascii_case(&q[12..])
     }
 
     fn first_a(msg: &[u8]) -> Option<Ipv4Addr> {
@@ -322,6 +438,21 @@ mod dns {
         use super::*;
 
         #[test]
+        fn only_the_answer_to_this_question_is_accepted() {
+            let q = query(0x1234, "apiban.org").unwrap();
+            let mut good = q.clone();
+            good[2] |= 0x80;
+            assert!(answers(&good, &q));
+            assert!(!answers(&q, &q), "a query is not a response");
+            for i in [0, 1, 5, 13, q.len() - 1] {
+                let mut bad = good.clone();
+                bad[i] ^= 0x01;
+                assert!(!answers(&bad, &q), "byte {i}");
+            }
+            assert!(!answers(&good[..q.len() - 1], &q));
+        }
+
+        #[test]
         fn parses_an_a_record_from_a_real_looking_response() {
             // A minimal response: 1 question, 1 answer A = 1.2.3.4.
             let msg = [
@@ -359,7 +490,7 @@ fn parse(body: &str) -> Batch {
 
     if let Some(rest) = body.split("\"ID\"").nth(1) {
         if let Some(v) = between(rest, '"', '"') {
-            if !v.is_empty() && v != "none" {
+            if is_valid_id(v) {
                 next_id = Some(v.to_string());
             }
         }
@@ -369,7 +500,9 @@ fn parse(body: &str) -> Batch {
         for tok in arr.split(',') {
             if let Some(v) = between(tok, '"', '"') {
                 if let Ok(ip) = v.trim().parse::<Ipv4Addr>() {
-                    ips.push(ip);
+                    if is_global(ip) {
+                        ips.push(ip);
+                    }
                     if ips.len() >= MAX_PER_FETCH {
                         break;
                     }
@@ -462,10 +595,41 @@ mod tests {
     #[test]
     fn respects_the_per_batch_ceiling() {
         let many: Vec<String> = (0..MAX_PER_FETCH + 100)
-            .map(|i| format!("\"10.{}.{}.1\"", i / 256, i % 256))
+            .map(|i| format!("\"45.{}.{}.1\"", i / 256, i % 256))
             .collect();
         let body = format!("{{\"ID\":\"5\",\"ipaddress\":[{}]}}", many.join(","));
         assert_eq!(parse(&body).ips.len(), MAX_PER_FETCH);
+    }
+
+    #[test]
+    fn only_a_number_is_an_id() {
+        for bad in ["", "none", "1/../x", "1 2", "123456789012345678901", "1\n"] {
+            assert!(!is_valid_id(bad), "{bad:?}");
+        }
+        assert!(is_valid_id("1789480638"));
+        let b = parse(r#"{"ID":"5/../../x","ipaddress":["45.1.1.1"]}"#);
+        assert_eq!((b.ips.len(), b.next_id), (1, None));
+    }
+
+    #[test]
+    fn addresses_that_are_not_on_the_internet_are_dropped() {
+        let b = parse(
+            r#"{"ID":"5","ipaddress":["0.0.0.0","10.1.1.1","127.0.0.1","192.168.0.1",
+            "169.254.1.1","100.64.0.1","224.0.0.1","255.255.255.255","198.18.0.1","45.1.1.1"]}"#,
+        );
+        assert_eq!(b.ips, vec![Ipv4Addr::new(45, 1, 1, 1)]);
+    }
+
+    #[test]
+    fn the_feed_never_takes_more_than_its_share_of_the_map() {
+        let mut f = InForce::new(100);
+        let ip = |i: usize| Ipv4Addr::from(0x2d00_0000 + i as u32);
+        assert!((0..MAX_FEED).all(|i| f.admit(ip(i), 0)));
+        assert!(!f.admit(ip(MAX_FEED), 1));
+        assert!(f.admit(ip(0), 1), "one already in force is refreshed");
+        assert_eq!(f.refused(), 1);
+        // Once they expire there is room again.
+        assert!((0..APPLY_CHUNK).any(|i| f.admit(ip(MAX_FEED + i), 200)));
     }
 
     // ---- applying a batch ----

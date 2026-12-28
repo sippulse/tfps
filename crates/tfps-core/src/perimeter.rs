@@ -66,6 +66,10 @@ static INJECTION: &[&str] = &[
 /// scanner uses. Matched case-insensitively as a substring, so `censysinspect@censys.io`
 /// and `<sip:...@sip5060.net>` are both caught.
 ///
+/// Only the URI is read, never the display name, and a marker counts only as a whole word.
+/// The caller of a transit call chooses the display name while the packet's source is the
+/// carrier's trunk, so one call from "Amit Tiwari" (`iwar`) used to condemn the trunk.
+///
 /// The bar for adding one: it must not appear in legitimate traffic. Domains and tool names
 /// clear it; a bare word like `test` or an extension like `100` does not, and is left out.
 static SCANNER_IDS: &[&str] = &[
@@ -102,6 +106,46 @@ static SCANNER_IDS: &[&str] = &[
     "warvox",
     "siprecon",
 ];
+
+/// The ASCII characters of `s`, one bit each. A text holding a marker holds all of its
+/// characters, so comparing two sets rules out nearly every marker without searching for it.
+const fn ascii_set(s: &str) -> u128 {
+    let b = s.as_bytes();
+    let (mut set, mut i) = (0u128, 0);
+    while i < b.len() {
+        if b[i] < 128 {
+            set |= 1 << b[i];
+        }
+        i += 1;
+    }
+    set
+}
+
+const fn ascii_sets<const N: usize>(markers: &[&str]) -> [u128; N] {
+    let (mut sets, mut i) = ([0u128; N], 0);
+    while i < N {
+        sets[i] = ascii_set(markers[i]);
+        i += 1;
+    }
+    sets
+}
+
+static INJECTION_SETS: [u128; INJECTION.len()] = ascii_sets(INJECTION);
+static SCANNER_SETS: [u128; SCANNER_IDS.len()] = ascii_sets(SCANNER_IDS);
+
+/// The markers that `text` has every character of.
+fn candidates<'a>(
+    text: &str,
+    markers: &'a [&'static str],
+    sets: &'a [u128],
+) -> impl Iterator<Item = &'static str> + 'a {
+    let have = ascii_set(text);
+    markers
+        .iter()
+        .zip(sets)
+        .filter(move |(_, set)| have & **set == **set)
+        .map(|(m, _)| *m)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Match {
@@ -238,21 +282,22 @@ impl NoiseFilter {
                 continue;
             };
             let lower = addr.to_ascii_lowercase();
-            for pat in INJECTION {
-                // `;` is legitimate as a SIP URI parameter separator (`;tag=`,
-                // `;transport=`), so it only counts inside the **user part**.
-                // `;` is a legitimate URI parameter separator, so it only counts inside
-                // the user part — before the `@`. `uri_addr` has already removed the
-                // display name and stopped at the first `;`, so a `;` present here is one
-                // the attacker put in the user part.
-                if *pat == ";" {
-                    if addr.split('@').next().is_some_and(|u| u.contains(';')) {
-                        self.injections += 1;
-                        return Some(pat);
-                    }
-                    continue;
-                }
-                if lower.contains(pat) {
+            // Everything before the `@` is the user part. Without one, only `tel:` has a
+            // user; `sip:host` is a host alone.
+            let (user, host) = match lower.split_once('@') {
+                Some((u, h)) => (u, h),
+                None => ("", lower.as_str()),
+            };
+            for pat in candidates(&lower, INJECTION, &INJECTION_SETS) {
+                let hit = match pat {
+                    ";" => has_foreign_param(user),
+                    // `--` starts every internationalised host label (`xn--`), and these
+                    // words sit inside real domains (`creditunion`).
+                    "--" => user.contains(pat),
+                    "union" | "select" => has_sql_word(user, pat),
+                    _ => user.contains(pat) || host.contains(pat),
+                };
+                if hit {
                     self.injections += 1;
                     return Some(pat);
                 }
@@ -278,15 +323,18 @@ impl NoiseFilter {
     /// misses, because their tell is the domain, not the UA (Censys, Shodan, LeakIX…).
     pub fn scanner_id(&mut self, fields: &[Option<&str>]) -> Option<&'static str> {
         for field in fields.iter().flatten() {
-            let lower = field.to_ascii_lowercase();
-            for id in SCANNER_IDS {
-                if lower.contains(id) {
+            let Some(addr) = uri_addr(field) else {
+                continue;
+            };
+            let lower = addr.to_ascii_lowercase();
+            for id in candidates(&lower, SCANNER_IDS, &SCANNER_SETS) {
+                if has_word(&lower, id) {
                     self.scanner_hits += 1;
                     return Some(id);
                 }
             }
             for id in &self.extra_scanners {
-                if lower.contains(id.as_str()) {
+                if has_word(&lower, id) {
                     self.scanner_hits += 1;
                     return Some("<file>");
                 }
@@ -335,6 +383,13 @@ impl NoiseFilter {
 /// file that the softswitch may not even be writing. Counted per AOR: a success for one
 /// account must not wipe a run against another.
 pub const AUTH_FAILURES_TO_BLOCK: usize = 5;
+
+/// How many failed authentications condemn a source **whichever accounts they name**.
+///
+/// The per-AOR threshold alone is walked around by rotating accounts. Twenty leaves room for
+/// an office behind one NAT with several misconfigured phones, each of which would reach
+/// the per-AOR threshold first.
+pub const AUTH_FAILURES_TOTAL_TO_BLOCK: usize = 20;
 
 /// Window for the failure counter, in seconds.
 pub const AUTH_FAILURE_WINDOW_SECS: u32 = 600;
@@ -412,6 +467,54 @@ impl<const N: usize> SlidingCount<N> {
     }
 }
 
+/// The last `N` events of one source inside a window, each tagged with an AOR hash.
+///
+/// Always compact: expired and removed entries give their slot back. A ring that only marked
+/// them empty let a source with one valid account push its own evidence out, by spending a
+/// slot on every success.
+#[derive(Debug, Clone)]
+struct Recent<const N: usize> {
+    entries: [(u64, u32); N],
+    len: usize,
+}
+
+impl<const N: usize> Default for Recent<N> {
+    fn default() -> Self {
+        Self {
+            entries: [(0, 0); N],
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> Recent<N> {
+    fn live(&self) -> &[(u64, u32)] {
+        &self.entries[..self.len]
+    }
+
+    fn retain(&mut self, keep: impl Fn(&(u64, u32)) -> bool) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            if keep(&self.entries[i]) {
+                self.entries[kept] = self.entries[i];
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    /// Drops what left the window, then appends. When full, the oldest gives way.
+    fn push(&mut self, id: u64, now: u32, span: u32) {
+        self.retain(|(_, t)| now.saturating_sub(*t) < span);
+        if self.len == N {
+            self.entries.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.entries[self.len] = (id, now);
+        self.len += 1;
+    }
+}
+
 /// The distinct extensions (AORs) one source has probed with REGISTER inside a window,
 /// tracked by a hash of the target user with capacity `N`.
 ///
@@ -420,24 +523,8 @@ impl<const N: usize> SlidingCount<N> {
 /// own few — AOR(s), so it never climbs however many times it retransmits or re-registers,
 /// and whether or not its responses are ever captured. Only a source spraying REGISTERs
 /// across many *different* extensions rises, which is the definition of enumeration.
-#[derive(Debug)]
-pub struct RegProbes<const N: usize> {
-    ids: [u64; N],
-    stamps: [u32; N],
-    len: u8,
-    next: u8,
-}
-
-impl<const N: usize> Default for RegProbes<N> {
-    fn default() -> Self {
-        Self {
-            ids: [0; N],
-            stamps: [0; N],
-            len: 0,
-            next: 0,
-        }
-    }
-}
+#[derive(Debug, Default)]
+pub struct RegProbes<const N: usize>(Recent<N>);
 
 impl<const N: usize> RegProbes<N> {
     /// Records a probe against extension `id` (a hash of the AOR) at `now`, and returns how
@@ -445,104 +532,45 @@ impl<const N: usize> RegProbes<N> {
     /// the window refreshes it without growing the count — so retransmissions and periodic
     /// re-registrations of the same AOR never accumulate.
     pub fn record(&mut self, id: u64, now: u32, span: u32) -> u32 {
-        for i in 0..self.len as usize {
-            if self.ids[i] == id && now.saturating_sub(self.stamps[i]) < span {
-                self.stamps[i] = now;
-                return self.count_within(now, span);
-            }
-        }
-        self.ids[self.next as usize] = id;
-        self.stamps[self.next as usize] = now;
-        self.next = ((self.next as usize + 1) % N) as u8;
-        if (self.len as usize) < N {
-            self.len += 1;
-        }
-        self.count_within(now, span)
-    }
-
-    /// How many distinct extensions fall inside `span`, without recording one.
-    pub fn count_within(&self, now: u32, span: u32) -> u32 {
-        self.stamps[..self.len as usize]
-            .iter()
-            .filter(|s| now.saturating_sub(**s) < span)
-            .count() as u32
+        self.remove(id);
+        self.0.push(id, now, span);
+        self.0.len as u32
     }
 
     /// Forgets one accepted AOR. A success for one extension must not wipe the probes of
     /// every other extension: that was the enumeration bypass.
     pub fn remove(&mut self, id: u64) {
-        for i in 0..self.len as usize {
-            if self.ids[i] == id {
-                self.ids[i] = u64::MAX;
-                self.stamps[i] = 0;
-            }
-        }
-    }
-
-    /// Forgets everything. Kept for tests that need a clean ring.
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.next = 0;
+        self.0.retain(|(i, _)| *i != id);
     }
 }
 
-/// Failed authentications for one source, tracked **per AOR**.
+/// Failed authentications for one source, counted **per AOR** and in total.
 ///
 /// A single successful login must not wipe failures recorded while guessing a *different*
 /// account: an attacker holding one valid credential could otherwise alternate it with
-/// guesses and keep the counter at zero forever. The ring has the same five slots; the
-/// threshold counts only failures for the same AOR in the window.
-#[derive(Debug, Clone)]
-pub struct AuthFailures {
-    entries: [(u64, u32); AUTH_FAILURES_TO_BLOCK],
-    len: u8,
-    next: u8,
-}
-
-impl Default for AuthFailures {
-    fn default() -> Self {
-        Self {
-            entries: [(0, 0); AUTH_FAILURES_TO_BLOCK],
-            len: 0,
-            next: 0,
-        }
-    }
-}
+/// guesses and keep the counter at zero forever.
+///
+/// The capacity is the total threshold. Until that many failures are inside the window all
+/// of them are held, so the per-AOR count is exact; from then on the total itself fires.
+#[derive(Debug, Clone, Default)]
+pub struct AuthFailures(Recent<AUTH_FAILURES_TOTAL_TO_BLOCK>);
 
 impl AuthFailures {
-    /// Records a rejection for `aor` and reports how many for that AOR fall inside `span`.
+    /// Records a rejection for `aor`. Reports the count that matters — the total once it
+    /// reached its own threshold, this AOR's otherwise — and whether it condemns.
     pub fn record(&mut self, aor: u64, now: u32, span: u32) -> (u32, bool) {
-        self.entries[self.next as usize] = (aor, now);
-        self.next = ((self.next as usize + 1) % AUTH_FAILURES_TO_BLOCK) as u8;
-        if (self.len as usize) < AUTH_FAILURES_TO_BLOCK {
-            self.len += 1;
+        self.0.push(aor, now, span);
+        let total = self.0.len;
+        if total >= AUTH_FAILURES_TOTAL_TO_BLOCK {
+            return (total as u32, true);
         }
-        let n = self.count_within(aor, now, span);
-        (n, n as usize >= AUTH_FAILURES_TO_BLOCK)
-    }
-
-    /// How many failures for `aor` fall inside `span`.
-    pub fn count_within(&self, aor: u64, now: u32, span: u32) -> u32 {
-        self.entries[..self.len as usize]
-            .iter()
-            .filter(|(a, t)| *a == aor && now.saturating_sub(*t) < span)
-            .count() as u32
+        let n = self.0.live().iter().filter(|(a, _)| *a == aor).count();
+        (n as u32, n >= AUTH_FAILURES_TO_BLOCK)
     }
 
     /// Forgets the failures for one accepted AOR.
     pub fn clear_aor(&mut self, aor: u64) {
-        for entry in &mut self.entries[..self.len as usize] {
-            if entry.0 == aor {
-                entry.0 = u64::MAX; // a sentinel that no real hash will match
-                entry.1 = 0;
-            }
-        }
-    }
-
-    /// Forgets everything. Kept for tests that need a clean ring.
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.next = 0;
+        self.0.retain(|(a, _)| *a != aor);
     }
 }
 
@@ -568,21 +596,7 @@ fn matches_sig(ua: &str, sig: &str, kind: Match) -> bool {
 fn uri_addr(value: &str) -> Option<&str> {
     // A `From`/`To` value is `[display-name] <addr-spec> *(;param)`, or a bare `addr-spec`
     // with its own `*(;param)`. The scan must reach `user@host` and nothing else.
-    //
-    // A **quoted** display name is the hazard the first attempt missed: it is free text the
-    // caller chose and may contain a literal `sip:` or an apostrophe, so it is skipped
-    // before anything else. The bracketed URI is then preferred over a bare one.
-    let after_name = match value.trim_start().strip_prefix('"') {
-        Some(rest) => match rest.find('"') {
-            Some(q) => &rest[q + 1..],
-            None => rest,
-        },
-        None => value,
-    };
-    let inner = match (after_name.find('<'), after_name.find('>')) {
-        (Some(a), Some(b)) if b > a => &after_name[a + 1..b],
-        _ => after_name,
-    };
+    let inner = crate::sip::addr_spec(value);
     let start = crate::sip::find_scheme(inner)?;
     let rest = &inner[start..];
 
@@ -596,6 +610,95 @@ fn uri_addr(value: &str) -> Option<&str> {
         .map(|i| host_from + i)
         .unwrap_or(rest.len());
     Some(&rest[..tail])
+}
+
+/// Parameters a user part may legitimately carry: number portability and trunk groups
+/// (RFC 3966, RFC 4694, RFC 4904) and the calling-party ones carriers add.
+const USER_PARAMS: &[&str] = &[
+    "npdi",
+    "rn",
+    "rn-context",
+    "cic",
+    "cic-context",
+    "phone-context",
+    "ext",
+    "isub",
+    "isub-encoding",
+    "postd",
+    "enumdi",
+    "tgrp",
+    "trunk-context",
+    "cpc",
+    "oli",
+];
+
+/// Does the user part carry a `;` that is not one of the known telephone parameters?
+fn has_foreign_param(user: &str) -> bool {
+    user.split(';').skip(1).any(|p| {
+        let name = p.split('=').next().unwrap_or("");
+        !USER_PARAMS.contains(&name)
+    })
+}
+
+/// Is `word` present with no letter or digit touching it on either side?
+fn has_word(text: &str, word: &str) -> bool {
+    // The plain search answers first: nearly every message has none of the markers.
+    text.contains(word) && word_neighbours(text, word).next().is_some()
+}
+
+/// A SQL keyword used **as SQL**: a whole word next to something that separates tokens in a
+/// statement. A name such as `credit.union` or a user called `select` is neither.
+fn has_sql_word(user: &str, word: &str) -> bool {
+    if !user.contains(word) {
+        return false;
+    }
+    let decoded = percent_decode(user);
+    let separates = |c: Option<char>| {
+        c.is_some_and(|c| {
+            c.is_whitespace() || matches!(c, '+' | '/' | '*' | '(' | ')' | '\'' | '"')
+        })
+    };
+    let found = word_neighbours(&decoded, word).any(|(a, b)| separates(a) || separates(b));
+    found
+}
+
+/// The characters on each side of every whole-word occurrence of `word`.
+fn word_neighbours<'a>(
+    text: &'a str,
+    word: &'a str,
+) -> impl Iterator<Item = (Option<char>, Option<char>)> + 'a {
+    text.match_indices(word)
+        .map(move |(i, _)| {
+            (
+                text[..i].chars().next_back(),
+                text[i + word.len()..].chars().next(),
+            )
+        })
+        .filter(|(a, b)| {
+            let touches = |c: &Option<char>| c.is_some_and(|c| c.is_alphanumeric());
+            !touches(a) && !touches(b)
+        })
+}
+
+/// Decodes `%XX`, each byte read as one character. Enough to find ASCII separators.
+fn percent_decode(s: &str) -> String {
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], hex(b.get(i + 1)), hex(b.get(i + 2))) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8 as char);
+                i += 3;
+            }
+            _ => {
+                out.push(b[i] as char);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -835,6 +938,79 @@ mod tests {
             g.scanner_id(&[Some("<sip:a@mynewscanner.example>")]),
             Some("<file>")
         );
+    }
+
+    #[test]
+    fn ordinary_numbers_and_hosts_are_not_injection() {
+        let mut f = NoiseFilter::new();
+        for uri in [
+            "sip:+12025551212;npdi;rn=+12025550100@pbx;user=phone",
+            "sip:1234;phone-context=+1@pbx",
+            "sip:100@xn--mnchen-3ya.example",
+            "sip:100@pbx.creditunion.example",
+            "sip:pbx.select-telecom.example",
+            "sip:credit.union@pbx",
+            "sip:select@pbx",
+        ] {
+            assert_eq!(f.injection_in_uri(&[Some(uri)]), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn sql_is_still_injection_however_it_is_spaced() {
+        let mut f = NoiseFilter::new();
+        for uri in [
+            "sip:1%20union%20all@pbx",
+            "sip:1/**/union/**/all@pbx",
+            "sip:1+select+x@pbx",
+            "sip:1;npdi;drop@pbx",
+            "sip:1;npdi drop@pbx",
+            "sip:100@pbx'",
+        ] {
+            assert!(f.injection_in_uri(&[Some(uri)]).is_some(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_caller_name_never_condemns_the_trunk_that_carried_it() {
+        let mut f = NoiseFilter::new();
+        for from in [
+            "\"AMIT TIWARI\" <sip:1001@carrier.example>;tag=x",
+            "\"Rapid7 Helpdesk\" <sip:1001@carrier.example>;tag=x",
+            "\"sipvicious\" <sip:1001@carrier.example>;tag=shodan",
+            "\"x\\\" <sip:a@shodan.io>\" <sip:1001@carrier.example>",
+            "<sip:tiwari@carrier.example>",
+        ] {
+            assert_eq!(f.scanner_id(&[Some(from)]), None, "{from}");
+        }
+    }
+
+    #[test]
+    fn rotating_accounts_reaches_the_total() {
+        let mut f = AuthFailures::default();
+        let fired = (0..AUTH_FAILURES_TOTAL_TO_BLOCK as u32)
+            .position(|i| f.record(u64::from(i % 5), i, AUTH_FAILURE_WINDOW_SECS).1);
+        assert_eq!(fired, Some(AUTH_FAILURES_TOTAL_TO_BLOCK - 1));
+    }
+
+    #[test]
+    fn a_success_cannot_push_other_evidence_out() {
+        // One valid account (99) is used between guesses, to spend slots.
+        let mut f = AuthFailures::default();
+        let mut p = RegProbes::<16>::default();
+        let (mut failed, mut probed) = (false, 0);
+        for i in 0..10u32 {
+            failed |= f.record(1, i, 600).1;
+            probed = p.record(u64::from(i), i, 600);
+            for _ in 0..4 {
+                f.record(99, i, 600);
+                f.clear_aor(99);
+                p.record(99, i, 600);
+                p.remove(99);
+            }
+        }
+        assert!(failed);
+        assert_eq!(probed, 10);
     }
 
     #[test]

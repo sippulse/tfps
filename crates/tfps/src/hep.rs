@@ -116,24 +116,37 @@ pub struct Auth {
     pub mode: AuthMode,
 }
 
-/// Reads the shared secret from a file, refusing one the world can read.
+/// Reads the shared secret from a file only its owner can reach.
 ///
-/// A secret in a world-readable file is not a secret, and a tool that reads it
-/// anyway lets the operator believe the stream is authenticated when any local
-/// user can sign into it. The contents are trimmed, as the receiver trims its
-/// own copy, so a trailing newline from an editor is not part of the key.
+/// A secret anyone else can read is not a secret, one anyone else can write is theirs to
+/// choose, and a tool that uses it anyway lets the operator believe the stream is
+/// authenticated. The file is checked through the handle it is read from, so it cannot be
+/// swapped in between. The contents are trimmed, as the receiver trims its own copy, so a
+/// trailing newline from an editor is not part of the key.
 pub fn read_secret(path: &Path) -> Result<Vec<u8>, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.permissions().mode() & 0o004 != 0 {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(fail)?;
+    let meta = file.metadata().map_err(fail)?;
+    if meta.mode() & 0o077 != 0 {
         return Err(format!(
-            "{}: the secret is world-readable (mode {:04o}); chmod 600 it",
+            "{}: the secret is open to its group or the world (mode {:04o}); chmod 600 it",
             path.display(),
-            meta.permissions().mode() & 0o7777
+            meta.mode() & 0o7777
         ));
     }
-    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let key = String::from_utf8_lossy(&raw).trim().as_bytes().to_vec();
+    let me = rustix::process::geteuid().as_raw();
+    if meta.uid() != 0 && meta.uid() != me {
+        return Err(format!(
+            "{}: the secret belongs to uid {}, not to root or to the user running this",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(fail)?;
+    let key = raw.trim_ascii().to_vec();
     if key.is_empty() {
         return Err(format!("{}: the secret file is empty", path.display()));
     }
@@ -976,9 +989,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let open = dir.join("open.key");
         std::fs::write(&open, "s3cr3t\n").unwrap();
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let e = read_secret(&open).unwrap_err();
-        assert!(e.contains("world"), "the refusal must say why: {e}");
+        for mode in [0o644, 0o640, 0o620, 0o602] {
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = read_secret(&open).unwrap_err();
+            assert!(e.contains("world"), "the refusal must say why: {e}");
+        }
 
         let closed = dir.join("closed.key");
         std::fs::write(&closed, "  s3cr3t\n").unwrap();
