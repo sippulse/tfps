@@ -416,57 +416,6 @@ pub const AUTH_ATTEMPTS_TO_BLOCK: usize = 50;
 /// temporary, and a NAT belongs in `ignoreip`.
 pub const AUTH_WINDOW_SECS: u32 = 60;
 
-/// A sliding count of the last `N` events, sized exactly to the threshold it serves.
-///
-/// If the oldest of `N` timestamps is still inside the window, the threshold has been
-/// reached — so nothing older than the last `N` events ever needs storing. Constant memory
-/// per source, no allocation, and no background sweep.
-#[derive(Debug, Clone)]
-pub struct SlidingCount<const N: usize> {
-    stamps: [u32; N],
-    len: u8,
-    next: u8,
-}
-
-impl<const N: usize> Default for SlidingCount<N> {
-    fn default() -> Self {
-        Self {
-            stamps: [0; N],
-            len: 0,
-            next: 0,
-        }
-    }
-}
-
-impl<const N: usize> SlidingCount<N> {
-    /// Records an event and reports how many fall inside `span`, and whether that reached
-    /// `N`.
-    pub fn record(&mut self, now: u32, span: u32) -> (u32, bool) {
-        self.stamps[self.next as usize] = now;
-        self.next = ((self.next as usize + 1) % N) as u8;
-        if (self.len as usize) < N {
-            self.len += 1;
-        }
-        let n = self.count_within(now, span);
-        (n, n as usize >= N)
-    }
-
-    /// How many events fall inside `span`, without recording one.
-    pub fn count_within(&self, now: u32, span: u32) -> u32 {
-        self.stamps[..self.len as usize]
-            .iter()
-            .filter(|s| now.saturating_sub(**s) < span)
-            .count() as u32
-    }
-
-    /// Forgets everything. Called when a credential is **accepted**: a success means the
-    /// earlier rejections were someone typing a password wrong, not an attack.
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.next = 0;
-    }
-}
-
 /// The last `N` events of one source inside a window, each tagged with an AOR hash.
 ///
 /// Always compact: expired and removed entries give their slot back. A ring that only marked
@@ -586,7 +535,23 @@ impl AuthFailures {
 }
 
 /// Authenticated attempts for one source, regardless of outcome. The volume backstop.
-pub type AuthAttempts = SlidingCount<AUTH_ATTEMPTS_TO_BLOCK>;
+///
+/// An exact retransmission is the same attempt. Counting those blocked an office of five
+/// phones whenever the server stopped answering, since each REGISTER is then sent some eleven
+/// times in 32 seconds.
+#[derive(Debug, Clone, Default)]
+pub struct AuthAttempts(Recent<AUTH_ATTEMPTS_TO_BLOCK>);
+
+impl AuthAttempts {
+    /// Records `attempt` (a hash) and reports how many different ones fall inside `span`, and
+    /// whether that condemns.
+    pub fn record(&mut self, attempt: u64, now: u32, span: u32) -> (u32, bool) {
+        self.0.retain(|(a, _)| *a != attempt);
+        self.0.push(attempt, now, span);
+        let n = self.0.len;
+        (n as u32, n >= AUTH_ATTEMPTS_TO_BLOCK)
+    }
+}
 
 fn matches_sig(ua: &str, sig: &str, kind: Match) -> bool {
     match kind {
@@ -1068,7 +1033,7 @@ mod tests {
         // the volume backstop.
         let mut a = AuthAttempts::default();
         for cycle in 0..12u32 {
-            let (_, blocks) = a.record(cycle * 300, AUTH_WINDOW_SECS);
+            let (_, blocks) = a.record(cycle.into(), cycle * 300, AUTH_WINDOW_SECS);
             assert!(!blocks, "periodic legitimate registration must never block");
         }
     }
@@ -1078,7 +1043,7 @@ mod tests {
         let mut a = AuthAttempts::default();
         let mut fired = false;
         for i in 0..AUTH_ATTEMPTS_TO_BLOCK as u32 {
-            let (_, b) = a.record(1000 + i, AUTH_WINDOW_SECS); // one per second
+            let (_, b) = a.record(i.into(), 1000 + i, AUTH_WINDOW_SECS); // one per second
             fired = b;
         }
         assert!(fired, "20 attempts in 20 s must block");
@@ -1117,10 +1082,10 @@ mod tests {
         let mut a = AuthAttempts::default();
         // 19 attempts, not enough.
         for i in 0..(AUTH_ATTEMPTS_TO_BLOCK as u32 - 1) {
-            assert!(!a.record(1000 + i, AUTH_WINDOW_SECS).1);
+            assert!(!a.record(i.into(), 1000 + i, AUTH_WINDOW_SECS).1);
         }
         // Much later, an isolated attempt must not add up with the old ones.
-        let (n, blocks) = a.record(1000 + AUTH_WINDOW_SECS * 3, AUTH_WINDOW_SECS);
+        let (n, blocks) = a.record(99, 1000 + AUTH_WINDOW_SECS * 3, AUTH_WINDOW_SECS);
         assert_eq!(n, 1);
         assert!(!blocks);
     }

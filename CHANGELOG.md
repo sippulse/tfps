@@ -70,6 +70,8 @@ To try it first, run with `--no-enforce` for a few days and read the `WOULD BLOC
 
 ### Fixed
 
+- An office is no longer blocked because its phones retransmit while the server is down.
+  Five phones used to be enough. The volume rule no longer counts retransmissions.
 - `tfps_ctl unban` holds. The source used to be blocked again by its next REGISTER, because
   the attempts that got it blocked still counted for ten minutes.
 - Answers sent by a softswitch on the same host are now captured. By Norm Brandinger.

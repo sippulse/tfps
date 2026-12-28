@@ -237,6 +237,26 @@ fn nonce_id(nonce: &str) -> u64 {
     fnv1a(nonce.bytes())
 }
 
+/// Identifies one attempt: the transaction and everything presented as a credential. Both,
+/// so that neither a new guess inside one transaction nor a flood of new transactions with
+/// one credential passes for a retransmission.
+fn attempt_id(req: &sip::Request) -> u64 {
+    let key = sip::transaction_key(
+        req.via_branch(),
+        req.call_id.as_deref(),
+        req.cseq.as_deref(),
+    );
+    [
+        key.as_deref(),
+        req.authorization.as_deref(),
+        req.second_authorization.as_deref(),
+    ]
+    .into_iter()
+    .fold(0, |h: u64, part| {
+        h.rotate_left(1) ^ fnv1a(part.unwrap_or("").bytes())
+    })
+}
+
 /// Ceiling on remembered known-good peers, to bound memory.
 const MAX_KNOWN_PEERS: usize = 50_000;
 
@@ -1059,7 +1079,9 @@ impl Engine {
                     );
                 }
                 // The volume backstop, for deployments where no response is ever seen.
-                let (n, exceeded) = st.auth_attempts.record(now.0, AUTH_WINDOW_SECS);
+                let (n, exceeded) =
+                    st.auth_attempts
+                        .record(attempt_id(req), now.0, AUTH_WINDOW_SECS);
                 if exceeded {
                     self.stats.auth_abuse += 1;
                     return Decision::AuthAbuse { attempts: n };
@@ -2216,6 +2238,53 @@ mod tests {
         exchange(&mut e, 100, true, 200, 20);
         let d = exchange(&mut e, 101, true, 403, 21);
         assert!(!matches!(d, Decision::AuthFailure { .. }), "{d:?}");
+    }
+
+    /// A REGISTER whose digest differs with every `guess`, as a real one does.
+    fn stuffing(ext: &str, branch: u32, guess: u32) -> Vec<u8> {
+        String::from_utf8(register_ext(branch, ext, true))
+            .unwrap()
+            .replace("deadbeef", &format!("{guess:08x}"))
+            .into_bytes()
+    }
+
+    #[test]
+    fn phones_retransmitting_to_a_silent_server_are_not_stuffing() {
+        // 45 phones, each sending its REGISTER eleven times in 32 seconds.
+        let mut e = engine();
+        for at in [0, 0, 1, 3, 7, 11, 15, 19, 23, 27, 31] {
+            for phone in 0..45 {
+                let p = stuffing("2001", phone, phone);
+                let d = e.observe_packet(peer(), switch(), &p, t(at)).1;
+                assert!(!matches!(d, Decision::AuthAbuse { .. }), "{at}: {d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stuffing_is_caught_however_the_transaction_is_dressed() {
+        // One branch for every guess, as if they were retransmissions of one request.
+        let mut e = engine();
+        let fired = (0..60u32).position(|g| {
+            let p = stuffing("2001", 7, g);
+            matches!(
+                e.observe_packet(peer(), switch(), &p, t(g / 2)).1,
+                Decision::AuthAbuse { .. }
+            )
+        });
+        assert_eq!(fired, Some(49));
+        // Each guess repeated, to try to push the distinct ones out of the count.
+        let mut e = engine();
+        let fired = (0..60u32).position(|g| {
+            (0..5).any(|_| {
+                let p = stuffing("2001", 7, g);
+                matches!(
+                    e.observe_packet(peer(), switch(), &p, t(g / 2)).1,
+                    Decision::AuthAbuse { .. }
+                )
+            })
+        });
+        assert_eq!(fired, Some(49));
     }
 
     #[test]

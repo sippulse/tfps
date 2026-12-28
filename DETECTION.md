@@ -345,7 +345,8 @@ different extension. The failure ring is per AOR for exactly that reason.
 The rule counts failures rather than volume. A NAT whose phones succeed is not flagged; a
 NAT with no captured responses can still look like an enumerator, so put it in `ignoreip`.
 The registration-scan floor is 10 distinct AORs in 10 minutes; the auth-volume backstop is
-50 authenticated attempts in 60 seconds.
+50 authenticated attempts in 60 seconds. An exact retransmission is the same attempt: a phone
+repeats its REGISTER some eleven times when the server is silent.
 
 #### The backstop, and why it must exist
 
