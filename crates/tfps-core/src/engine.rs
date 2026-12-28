@@ -260,6 +260,9 @@ fn attempt_id(req: &sip::Request) -> u64 {
 /// Ceiling on remembered known-good peers, to bound memory.
 const MAX_KNOWN_PEERS: usize = 50_000;
 
+/// Ceiling on remembered accounts, across all peers. Each one took a valid password to add.
+const MAX_KNOWN_ACCOUNTS: usize = 200_000;
+
 /// How long a successful registration keeps a peer exempt from the third-party feed.
 /// Longer than any registration interval, so a peer that is briefly offline is not
 /// forgotten, but short enough that a reassigned dynamic IP does not inherit the trust for a
@@ -491,6 +494,10 @@ pub struct Engine {
     /// IP proved it holds valid credentials. Value is the last-auth instant, so a peer that
     /// stops registering eventually ages out.
     known_peers: std::collections::HashMap<Ipv4Addr, u32>,
+    /// The accounts that registered from each address, hashed, with the last time. Trying
+    /// one again is not enumeration, answered or not: when the server goes down, every phone
+    /// of an office asks at once and none succeeds. Any other extension still counts.
+    known_accounts: std::collections::HashMap<(Ipv4Addr, u64), u32>,
     /// Whether behavioural fraud detection runs at all.
     ///
     /// **Off by default.** The product is noise reduction — the perimeter and its clean
@@ -514,6 +521,7 @@ impl Engine {
             params: Params::default(),
             home_countries: std::collections::HashSet::new(),
             known_peers: std::collections::HashMap::new(),
+            known_accounts: std::collections::HashMap::new(),
             behavioural: false,
             noise_filter: NoiseFilter::new(),
             stats: Stats::default(),
@@ -621,6 +629,36 @@ impl Engine {
         if self.known_peers.len() < MAX_KNOWN_PEERS {
             self.known_peers.insert(ip, last_auth);
         }
+    }
+
+    fn is_known_account(&self, ip: Ipv4Addr, aor: u64, now: Timestamp) -> bool {
+        self.known_accounts
+            .get(&(ip, aor))
+            .is_some_and(|last| now.0.saturating_sub(*last) < KNOWN_PEER_TTL_SECS)
+    }
+
+    /// Accounts that registered at or after `since`, for persistence. A host that reboots
+    /// restarts this program and the softswitch together, which is when they matter.
+    pub fn export_known_accounts(
+        &self,
+        since: u32,
+    ) -> impl Iterator<Item = (Ipv4Addr, u64, u32)> + '_ {
+        self.known_accounts
+            .iter()
+            .filter(move |(_, ts)| **ts >= since)
+            .map(|((ip, aor), ts)| (*ip, *aor, *ts))
+    }
+
+    pub fn import_known_account(&mut self, ip: Ipv4Addr, aor: u64, last_auth: u32) {
+        if self.known_accounts.len() < MAX_KNOWN_ACCOUNTS {
+            self.known_accounts.insert((ip, aor), last_auth);
+        }
+    }
+
+    /// Drops the accounts that have not registered lately.
+    pub fn prune_known_accounts(&mut self, now: Timestamp) {
+        self.known_accounts
+            .retain(|_, last| now.0.saturating_sub(*last) < KNOWN_PEER_TTL_SECS);
     }
 
     /// Refits the benign hypotheses and the volume prior from the deployment's own
@@ -866,6 +904,13 @@ impl Engine {
                     // seven days of perimeter immunity.
                     if let Some(aor) = aor {
                         st.reg_probes.remove(aor);
+                        // At the ceiling the account is only not remembered, and counts as
+                        // it did before there was a list.
+                        if self.known_accounts.len() < MAX_KNOWN_ACCOUNTS
+                            || self.known_accounts.contains_key(&(peer, aor))
+                        {
+                            self.known_accounts.insert((peer, aor), now.0);
+                        }
                     }
                     if self.known_peers.len() >= MAX_KNOWN_PEERS {
                         self.known_peers
@@ -1024,6 +1069,8 @@ impl Engine {
         // whether it was rejected is decided when the response arrives, in `observe_response`.
         let is_register = req.method == Method::Register;
         let credentialed = req.is_authenticated_attempt();
+        let aor_hash = ext_id(req.to_user().or(req.request_user()).unwrap_or(""));
+        let known_account = is_register && self.is_known_account(peer, aor_hash, now);
         let state = if is_register || credentialed {
             peer_state(
                 &mut self.peers,
@@ -1041,10 +1088,9 @@ impl Engine {
             // extensions and completes none. Counting distinct target extensions — not raw
             // attempts — is what keeps a legitimate endpoint safe: a phone registers its own
             // one (a device its few) AOR(s) however many times it retransmits, so it never
-            // climbs, and a source that has logged in even once is exempt outright.
-            let aor_text = req.to_user().or(req.request_user()).unwrap_or("");
-            let aor_hash = ext_id(aor_text);
-            if is_register {
+            // climbs. Nor does an office behind one address asking for the accounts it has
+            // registered before.
+            if is_register && !known_account {
                 let distinct = st.reg_probes.record(aor_hash, now.0, REG_SCAN_WINDOW_SECS);
                 // A success for one AOR removes only that AOR (on the response path). It no
                 // longer exempts the source from enumerating every other extension.
@@ -2285,6 +2331,105 @@ mod tests {
             })
         });
         assert_eq!(fired, Some(49));
+    }
+
+    fn office(e: &mut Engine, phones: std::ops::Range<u32>, at: u32) {
+        for i in phones {
+            let ext = format!("20{i:02}");
+            e.observe_packet(peer(), switch(), &register_ext(i, &ext, true), t(at));
+            e.observe_packet(switch(), peer(), &response(i, 200), t(at));
+        }
+    }
+
+    /// How many of `exts` it takes to be condemned, with no answer from the server.
+    fn scan(e: &mut Engine, exts: impl Iterator<Item = String>, at: u32) -> Option<usize> {
+        exts.enumerate()
+            .position(|(i, ext)| {
+                let p = reg_probe(90_000 + i as u32, &ext);
+                matches!(
+                    e.observe_packet(peer(), switch(), &p, t(at)).1,
+                    Decision::RegScan { .. }
+                )
+            })
+            .map(|i| i + 1)
+    }
+
+    #[test]
+    fn an_office_whose_server_went_down_is_not_a_scanner() {
+        let mut e = engine();
+        office(&mut e, 0..40, 0);
+        for at in [300, 360, 420, 480, 4000] {
+            let exts = (0..40).map(|i| format!("20{i:02}"));
+            assert_eq!(scan(&mut e, exts, at), None, "at {at}");
+        }
+    }
+
+    #[test]
+    fn known_accounts_give_no_cover_to_a_scan() {
+        // Unknown extensions reach the threshold as fast as from a stranger, alone or mixed
+        // with accounts the source really holds.
+        let mut e = engine();
+        office(&mut e, 0..40, 0);
+        let exts = (0..50).map(|i| format!("70{i:02}"));
+        assert_eq!(scan(&mut e, exts, 10), Some(REG_SCAN_EXTENSIONS));
+
+        let mut e = engine();
+        office(&mut e, 0..40, 0);
+        let exts = (0..80).map(|i| {
+            if i % 2 == 0 {
+                format!("20{:02}", i / 2)
+            } else {
+                format!("70{i:02}")
+            }
+        });
+        assert_eq!(scan(&mut e, exts, 10), Some(2 * REG_SCAN_EXTENSIONS));
+    }
+
+    #[test]
+    fn an_account_is_known_only_where_and_while_it_registered() {
+        let exts = || (0..12).map(|i| format!("20{i:02}"));
+        // Not by asking, nor by being refused.
+        let mut e = engine();
+        for i in 0..9 {
+            e.observe_packet(
+                peer(),
+                switch(),
+                &register_ext(i, &format!("20{i:02}"), true),
+                t(0),
+            );
+            e.observe_packet(switch(), peer(), &response(i, 403), t(0));
+        }
+        assert_eq!(scan(&mut e, exts(), 700), Some(REG_SCAN_EXTENSIONS));
+        // Not from another address.
+        let mut e = engine();
+        office(&mut e, 0..12, 0);
+        let other = Ipv4Addr::new(203, 0, 113, 77);
+        let fired = exts().enumerate().any(|(i, x)| {
+            let p = reg_probe(i as u32, &x);
+            matches!(
+                e.observe_packet(other, switch(), &p, t(1)).1,
+                Decision::RegScan { .. }
+            )
+        });
+        assert!(fired);
+        // Not for ever: the address may belong to somebody else by then.
+        assert_eq!(
+            scan(&mut e, exts(), KNOWN_PEER_TTL_SECS + 1),
+            Some(REG_SCAN_EXTENSIONS)
+        );
+    }
+
+    #[test]
+    fn known_accounts_survive_a_restart() {
+        let mut old = engine();
+        office(&mut old, 0..12, 0);
+        let mut e = engine();
+        for (ip, aor, ts) in old.export_known_accounts(0) {
+            e.import_known_account(ip, aor, ts);
+        }
+        assert_eq!(scan(&mut e, (0..12).map(|i| format!("20{i:02}")), 60), None);
+        e.prune_known_accounts(t(KNOWN_PEER_TTL_SECS + 1));
+        assert_eq!(e.export_known_accounts(0).count(), 0);
     }
 
     #[test]

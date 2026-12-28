@@ -845,6 +845,18 @@ fn main() -> ExitCode {
             Ok(_) => {}
             Err(e) => eprintln!("WARNING: could not load known peers: {e}"),
         }
+        match s.known_accounts_since(
+            start
+                .0
+                .saturating_sub(tfps_core::engine::KNOWN_PEER_TTL_SECS),
+        ) {
+            Ok(accounts) => {
+                for (ip, account, ts) in accounts {
+                    engine.import_known_account(ip, account, ts);
+                }
+            }
+            Err(e) => eprintln!("WARNING: could not load known accounts: {e}"),
+        }
     }
 
     // Re-apply what the feed already gave us. The map died with the previous process and
@@ -892,6 +904,8 @@ fn main() -> ExitCode {
     let mut nothing_seen_warned = false;
     let mut db = db;
     let mut last_checkpoint = start.0;
+    // Accounts that registered since then are not in the database yet.
+    let mut accounts_saved = 0;
     // Blind spots: counted so they can become a warning. Ignoring them silently would
     // repeat the very failure this project uses as its difference from fail2ban.
     let (mut n_ipv6, mut n_tcp, mut n_frag) = (0u64, 0u64, 0u64);
@@ -1250,6 +1264,12 @@ fn main() -> ExitCode {
                     eprintln!("WARNING: could not persist known peers: {e}");
                 }
                 s.known_peers_prune(t.0.saturating_sub(tfps_core::engine::KNOWN_PEER_TTL_SECS));
+                engine.prune_known_accounts(t);
+                match s.save_known_accounts(engine.export_known_accounts(accounts_saved)) {
+                    Ok(()) => accounts_saved = t.0,
+                    Err(e) => eprintln!("WARNING: could not persist known accounts: {e}"),
+                }
+                s.known_accounts_prune(t.0.saturating_sub(tfps_core::engine::KNOWN_PEER_TTL_SECS));
                 // Only the behavioural layer has learned state worth persisting.
                 if engine.behavioural_enabled() {
                     // Refit the benign hypotheses and the volume prior from the traffic seen
