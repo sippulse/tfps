@@ -1042,11 +1042,15 @@ fn main() -> ExitCode {
                             // because an unreachable branch that says nothing is how this
                             // defect happened in the first place.
                             match enforcer.as_mut() {
-                                Some(e) if e.already_blocked(subject, args.block_ttl) => {}
+                                // Packets queued before the block; they are spent too.
+                                Some(e) if e.already_blocked(subject, args.block_ttl) => {
+                                    engine.evidence_spent(subject, args.block_ttl);
+                                }
                                 Some(e) => match e.block(subject, args.block_ttl) {
                                     Ok(()) => {
                                         // So the DROPPED lines that follow can say why.
                                         e.note_block(subject, kind, detail);
+                                        engine.evidence_spent(subject, args.block_ttl);
                                         say!(
                                             "BLOCKED peer={subject} reason={kind} detail={detail} ttl={}s",
                                             args.block_ttl

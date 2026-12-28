@@ -571,6 +571,26 @@ impl Engine {
         self.known_peers.len()
     }
 
+    /// Starts `ip` afresh once its evidence has been acted on, so that an unban is not undone
+    /// by the next packet. Only what the perimeter counts is dropped, with the answers still
+    /// awaited, which would be counted again; what was learned about its calls stays.
+    ///
+    /// `ttl_secs` is how long the block lasts, `0` for ever. A block shorter than the counting
+    /// window keeps the evidence: forgetting would hand a guesser new tries at every expiry.
+    pub fn evidence_spent(&mut self, ip: Ipv4Addr, ttl_secs: u64) {
+        let window = u64::from(AUTH_FAILURE_WINDOW_SECS.max(REG_SCAN_WINDOW_SECS));
+        if ttl_secs != 0 && ttl_secs < window {
+            return;
+        }
+        if let Some(st) = self.peers.get_mut(&ip) {
+            st.auth_attempts = Default::default();
+            st.auth_failures = Default::default();
+            st.proven_failures = Default::default();
+            st.reg_probes = Default::default();
+            st.pending = Default::default();
+        }
+    }
+
     /// Known-good peers, for persistence — they must survive a restart so the APIBAN feed,
     /// re-applied at boot, cannot knock a registered customer off before it re-registers.
     pub fn export_known_peers(&self) -> impl Iterator<Item = (Ipv4Addr, u32)> + '_ {
@@ -2196,6 +2216,56 @@ mod tests {
         exchange(&mut e, 100, true, 200, 20);
         let d = exchange(&mut e, 101, true, 403, 21);
         assert!(!matches!(d, Decision::AuthFailure { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn an_unbanned_source_starts_afresh() {
+        let mut e = engine();
+        let scan = |e: &mut Engine, from: u32, at: u32| {
+            (from..from + REG_SCAN_EXTENSIONS as u32)
+                .position(|i| {
+                    matches!(
+                        e.observe(peer(), &reg_probe(i, &format!("50{i}")), t(at)),
+                        Decision::RegScan { .. }
+                    )
+                })
+                .map(|i| i + 1)
+        };
+        assert_eq!(scan(&mut e, 0, 0), Some(REG_SCAN_EXTENSIONS));
+        e.evidence_spent(peer(), 3600);
+        let d = e.observe(peer(), &reg_probe(100, "2001"), t(5));
+        assert!(!matches!(d, Decision::RegScan { .. }), "{d:?}");
+        // It is not an amnesty: the same behaviour is caught again, just as fast.
+        e.evidence_spent(peer(), 3600);
+        assert_eq!(scan(&mut e, 200, 10), Some(REG_SCAN_EXTENSIONS));
+    }
+
+    #[test]
+    fn answers_still_in_flight_do_not_count_after_a_block() {
+        let mut e = engine();
+        for n in 0..8 {
+            e.observe_packet(peer(), switch(), &register(n, true), t(0));
+        }
+        for n in 0..5 {
+            e.observe_packet(switch(), peer(), &response(n, 401), t(0));
+        }
+        e.evidence_spent(peer(), 3600);
+        let before = e.stats.auth_failures;
+        for n in 5..8 {
+            e.observe_packet(switch(), peer(), &response(n, 401), t(1));
+        }
+        assert_eq!(e.stats.auth_failures, before);
+    }
+
+    #[test]
+    fn a_block_shorter_than_the_window_keeps_the_evidence() {
+        let mut e = engine();
+        for n in 0..5 {
+            exchange(&mut e, n, true, 401, n);
+        }
+        e.evidence_spent(peer(), 60);
+        let d = exchange(&mut e, 9, true, 401, 70);
+        assert!(matches!(d, Decision::AuthFailure { .. }), "{d:?}");
     }
 
     #[test]

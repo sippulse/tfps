@@ -70,6 +70,8 @@ To try it first, run with `--no-enforce` for a few days and read the `WOULD BLOC
 
 ### Fixed
 
+- `tfps_ctl unban` holds. The source used to be blocked again by its next REGISTER, because
+  the attempts that got it blocked still counted for ten minutes.
 - Answers sent by a softswitch on the same host are now captured. By Norm Brandinger.
 
 ### Known limits
