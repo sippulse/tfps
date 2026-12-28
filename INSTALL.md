@@ -34,10 +34,14 @@ notices. Nothing in the installer changes your SIP service, your firewall or you
 2. **Installs `clang`, `bpftool` and the libbpf headers** when they are not there, through `apt-get` or `dnf`.
 3. **Gets the binaries**, from the first of these that applies:
    - `TFPS_TARBALL` — a release tarball you already have (see below);
-   - the repository, when you run it from a checkout;
-   - the **latest GitHub release**, verified against its published SHA-256;
-   - the **source**, built on the spot — only when the host has memory to spare, because
-     a Rust build on a small box can starve the SIP service the tool exists to protect.
+   - the repository, when you run its own `packaging/install.sh`;
+   - the source of `master`, built on the spot, **only if you set `TFPS_FROM_SOURCE=1`** —
+     and only when the host has memory to spare, because a Rust build on a small box can
+     starve the SIP service the tool exists to protect;
+   - the **latest GitHub release**, checked against its published SHA-256.
+
+   The checksum catches a damaged download. It comes from the same place as the tarball, so
+   it does not prove who built it; see "Checking who built a release" below.
 4. **Compiles the XDP program** against this kernel's BTF, into
    `/usr/local/lib/tfps/tfps_xdp.o`.
 5. **Installs** `tfps` and `tfps_ctl` into `/usr/local/bin`, the unit into
@@ -47,7 +51,7 @@ notices. Nothing in the installer changes your SIP service, your firewall or you
    prints where it came from.
 
 The whole script is [`packaging/install.sh`](packaging/install.sh). The URL above serves a
-short bootstrap that fetches it and runs it as root, so that reading one file tells you
+short bootstrap that fetches it **from the release being installed** and runs it as root, so that reading one file tells you
 everything the one-liner does.
 
 ## Right after installing
@@ -91,6 +95,16 @@ curl -fsSL https://tfps.co/install.sh | TFPS_VERSION=v0.3.1 sh
 `TFPS_VERSION` is a tag from the [releases page](https://github.com/sippulse/tfps/releases).
 The default is `latest`.
 
+## Checking who built a release
+
+Releases after v0.3.1 carry a signed provenance attestation. With the GitHub CLI:
+
+```sh
+gh attestation verify tfps-x86_64-linux-musl.tar.gz --repo sippulse/tfps
+```
+
+Then install that file with `TFPS_TARBALL`.
+
 ## Installing from a tarball you already have
 
 For hosts without Internet access, or when you build on one machine and install on many:
@@ -99,7 +113,8 @@ For hosts without Internet access, or when you build on one machine and install 
 curl -fsSL https://tfps.co/install.sh | TFPS_TARBALL=/root/tfps-x86_64-linux-musl.tar.gz sh
 ```
 
-`TFPS_TARBALL` may also be a URL. The tarball is the release artefact,
+`TFPS_TARBALL` may also be an `https://` URL, with `TFPS_SHA256=<hex>` or a `.sha256` file
+beside it. The tarball is the release artefact,
 `tfps-x86_64-linux-musl.tar.gz`, with this layout:
 
 ```
@@ -151,6 +166,10 @@ rm -rf /var/lib/tfps /etc/tfps
 ```
 
 Stopping the service removes the XDP program from the interface, so no block outlives it.
+The exception is a host where another product pins a drop map at
+`/sys/fs/bpf/sipvault/drop_ips`: TFPS writes its blocks there instead of loading its own
+program, and those last until their TTL, whoever is running. The startup report says
+`shared map` when that is the case.
 
 ## When something is off
 
@@ -163,9 +182,12 @@ Stopping the service removes the XDP program from the interface, so no block out
 - **enforcement INACTIVE in the startup report** — the daemon is running and observing but
   could not attach XDP. On some kernels `CAP_SYS_ADMIN` is required to load BPF; the unit
   grants it and says why. Check `journalctl -u tfps -b` for the exact error.
-- **`only N MB of memory is available`** — the host has no release to download from and
-  not enough memory for a source build. Build on another machine and use `TFPS_TARBALL`,
+- **`only N MB of memory is available`** — the host does not have
+  enough memory for a source build. Build on another machine and use `TFPS_TARBALL`,
   or set `TFPS_FORCE_BUILD=1` if you accept the risk to whatever else runs there.
+- **`invalid configuration, not starting`** — `/etc/tfps/config.json` could not be read. TFPS
+  does not fall back to defaults, because that would drop your `ignoreip` and still block.
+  Your SIP service is not affected. Fix the file and `systemctl restart tfps`.
 - **Checksum mismatch** — the download did not match the SHA-256 published with the
   release. Nothing was installed. Run again; if it repeats, something between you and
   GitHub is altering the file.

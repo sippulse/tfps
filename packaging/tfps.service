@@ -24,6 +24,19 @@ ProtectSystem=full
 ReadOnlyPaths=/etc/tfps
 ProtectHome=yes
 PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# AF_PACKET captures, AF_NETLINK attaches XDP, the rest is DNS, APIBAN, HEP and the journal.
+RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX
 MemoryMax=192M
 
 StandardOutput=journal
