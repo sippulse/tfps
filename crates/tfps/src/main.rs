@@ -50,7 +50,7 @@ struct Args {
     verbose: bool,
     debug_unparsed: bool,
     xdp_obj: PathBuf,
-    shared_map: PathBuf,
+    shared_map: Option<PathBuf>,
     iface: Option<String>,
     block_ttl: u64,
     no_enforce: bool,
@@ -97,7 +97,7 @@ impl Default for Args {
             verbose: false,
             debug_unparsed: false,
             xdp_obj: PathBuf::from(xdp::DEFAULT_OBJ),
-            shared_map: PathBuf::from(xdp::SIPVAULT_DROP_MAP),
+            shared_map: None,
             iface: None,
             // One hour. A perimeter block must undo itself, and a scanner that returns is
             // re-blocked on its first packet — the cost of being wrong is one hour.
@@ -141,7 +141,7 @@ USAGE: tfps [options]
       --debug-unparsed     show the start of payloads that failed to parse
       --iface eth0         XDP interface               (default: default route)
       --xdp-obj PATH       our BPF object              (default: /usr/local/lib/tfps/tfps_xdp.o)
-      --drop-map PATH      a drop map already pinned by another product
+      --drop-map PATH      write blocks to a map another XDP program enforces
       --block-ttl N        seconds a block lasts       (default: 3600, 0 = never expires)
       --no-enforce         observe only, do not load XDP
       --no-enforce-one-way report one-way evidence but do not block it
@@ -219,7 +219,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--debug-unparsed" => a.debug_unparsed = true,
             "--xdp-obj" => a.xdp_obj = PathBuf::from(next("--xdp-obj")?),
-            "--drop-map" => a.shared_map = PathBuf::from(next("--drop-map")?),
+            "--drop-map" => a.shared_map = Some(PathBuf::from(next("--drop-map")?)),
             "--iface" => a.iface = Some(next("--iface")?),
             "--block-ttl" => {
                 a.block_ttl = next("--block-ttl")?.parse().map_err(|e| format!("{e}"))?;
@@ -314,7 +314,7 @@ fn apply_config(a: &mut Args, c: &config::Config) {
     a.manual_log_dir = c.manual_log_dir.clone();
     a.reapply_manual_bans = c.reapply_manual_bans;
     unless_given!("--xdp-obj", xdp_obj, c.xdp_obj.clone());
-    unless_given!("--drop-map", shared_map, c.drop_map.clone());
+    unless_given!("--drop-map", shared_map, c.drop_map.clone().map(Some));
 
     if !a.given.contains("--iface") && c.iface.is_some() {
         a.iface = c.iface.clone();
@@ -613,7 +613,7 @@ fn main() -> ExitCode {
             .or_else(xdp::default_interface)
             .unwrap_or_else(|| "eth0".to_string());
         match xdp::Enforcer::attach(
-            &args.shared_map,
+            args.shared_map.as_deref(),
             &args.xdp_obj,
             &iface,
             &args.ports,

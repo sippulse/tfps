@@ -573,8 +573,8 @@ packet, and userspace does not yet forge one, so the source is simply dropped.
 
 ### The map, and two endianness conventions
 
-`crates/tfps/src/xdp.rs:186`. TFPS prefers a drop map already pinned by another product
-(`/sys/fs/bpf/sipvault/drop_ips`) and only loads its own program when there is none —
+`crates/tfps/src/xdp.rs:186`. TFPS loads its own program, unless `drop_map` names a map
+that another program already enforces, in which case it writes the blocks there —
 because **one interface holds one XDP program**, and detaching whatever is already there
 would break someone's protection in production.
 

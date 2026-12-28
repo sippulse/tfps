@@ -168,7 +168,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse(&argv) {
+    let mut args = match parse(&argv) {
         Ok(a) => a,
         Err(e) if e.is_empty() => {
             say!("{}", usage().trim_end());
@@ -179,6 +179,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    // The daemon writes to `drop_map` when the configuration names one, so that is the
+    // map to read and edit here. If it cannot be used the daemon fell back to its own.
+    if args.map.is_none() {
+        match tfps::config::load(&args.config) {
+            tfps::config::Loaded::File(c, _) => {
+                args.map = c
+                    .drop_map
+                    .filter(|p| Blocklist::open(Some(p.as_path())).is_ok());
+            }
+            tfps::config::Loaded::Absent => {}
+            tfps::config::Loaded::Broken(e) => {
+                eprintln!("warning: {e}; assuming no drop_map is set");
+            }
+        }
+    }
 
     let r = match args.command.as_str() {
         "status" => status(&args),
@@ -2632,8 +2648,8 @@ mod tests {
         );
     }
 
-    /// `Blocklist::open` prefers an explicit pin, then a third party's shared
-    /// pin, then our own map by name, and records which in `b.source` "for the
+    /// `Blocklist::open` prefers a named pin (`--map` or `drop_map`), then
+    /// our own map by name, and records which in `b.source` "for the
     /// operator to see which plane they are editing" (its own words). The human
     /// path prints that string; without it in the document, a program cannot
     /// tell the daemon's own map from a third party's pinned one, which is the
@@ -2643,7 +2659,7 @@ mod tests {
         for source in [
             "own map id 7",
             "pinned map /sys/fs/bpf/tfps/blocked",
-            "shared map /sys/fs/bpf/sipvault/drop",
+            "shared map /sys/fs/bpf/other/drop",
         ] {
             let d = status_doc(Ok((0, source.to_string())), None, Path::new("/x"), "0.1.0");
             assert_eq!(

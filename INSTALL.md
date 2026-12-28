@@ -166,10 +166,10 @@ rm -rf /var/lib/tfps /etc/tfps
 ```
 
 Stopping the service removes the XDP program from the interface, so no block outlives it.
-The exception is a host where another product pins a drop map at
-`/sys/fs/bpf/sipvault/drop_ips`: TFPS writes its blocks there instead of loading its own
-program, and those last until their TTL, whoever is running. The startup report says
-`shared map` when that is the case.
+The exception is a host where `drop_map` in `config.json` names a map that another XDP
+program enforces: TFPS writes its blocks there instead of loading its own program, and
+those last until their TTL, whoever is running. The startup report says `shared map` when
+that is the case. It is only used when you set it.
 
 ## When something is off
 

@@ -28,17 +28,6 @@ use crate::drops::{
 /// Where the BPF object is looked for when `--xdp-obj` is not given.
 pub const DEFAULT_OBJ: &str = "/usr/local/lib/tfps/tfps_xdp.o";
 
-/// A drop map already pinned by another product, checked before attaching our own program.
-///
-/// Only **one** XDP program fits per interface, and detaching whatever is already there
-/// would break protection in production.
-///
-/// Writing into the existing map is the right call for three reasons: there is no hook
-/// conflict, no duplicated enforcement plane — the "half-built machinery" sin that killed
-/// the 2023 TFPS — and the drop still happens at XDP, before the libpcap tap, which is what
-/// keeps sngrep clean.
-pub const SIPVAULT_DROP_MAP: &str = "/sys/fs/bpf/sipvault/drop_ips";
-
 /// Index of `dropped` in the counter array, mirroring `ebpf/tfps_xdp.c`.
 pub const C_DROPPED: u32 = 0;
 /// Index of `seen`: packets on a watched port, blocked or not.
@@ -120,8 +109,12 @@ impl Counters {
 }
 
 impl Enforcer {
-    /// Obtains enforcement: uses an already-pinned drop map if there is one, and only
-    /// attaches our own program when there is not.
+    /// Obtains enforcement: attaches our own program, unless the operator named a drop map
+    /// another program already enforces (`drop_map`), in which case blocks go there.
+    ///
+    /// Only one XDP program fits per interface, so writing into the existing map is how
+    /// TFPS shares a host with one. It is never guessed from a path being there: a pin
+    /// left behind by a program that is gone would take the blocks and enforce nothing.
     ///
     /// Failure here is **never silent**: the caller must say so loudly and carry on in
     /// observe-only mode. An anti-fraud system that appears to protect without protecting
@@ -130,20 +123,20 @@ impl Enforcer {
     /// `verbose` makes every reported drop an announcement rather than one per source
     /// per minute; it is the daemon's `-v`.
     pub fn attach(
-        shared_map: &Path,
+        shared_map: Option<&Path>,
         obj: &Path,
         iface: &str,
         ports: &[u16],
         verbose: bool,
     ) -> Result<Self, String> {
-        if shared_map.exists() {
+        if let Some(shared_map) = shared_map {
             match Self::use_shared(shared_map) {
                 Ok(e) => return Ok(e),
                 Err(err) => {
                     // Not fatal — it falls back to our own program — but it must be said:
                     // silence here would hide that enforcement changed hands.
                     eprintln!(
-                        "warning: shared map {} exists but could not be used: {err}",
+                        "warning: drop_map {} could not be used, loading our own program instead: {err}",
                         shared_map.display()
                     );
                 }
@@ -608,8 +601,8 @@ pub struct Blocklist {
 }
 
 impl Blocklist {
-    /// Opens the map the daemon is actually using: an explicit path, else a third party's
-    /// pin, else our own by name — the same order of preference the daemon itself applies.
+    /// Opens the map the daemon is actually using: the path given (`--map`, or `drop_map`
+    /// from the configuration), else our own by name.
     pub fn open(explicit: Option<&Path>) -> Result<Self, String> {
         if let Some(p) = explicit {
             let map = Self::open_pin(p)?;
@@ -618,16 +611,6 @@ impl Blocklist {
                 big_endian: p != Path::new(""),
                 source: format!("pinned map {}", p.display()),
             });
-        }
-        let shared = Path::new(SIPVAULT_DROP_MAP);
-        if shared.exists() {
-            if let Ok(map) = Self::open_pin(shared) {
-                return Ok(Self {
-                    map,
-                    big_endian: true,
-                    source: format!("shared map {}", shared.display()),
-                });
-            }
         }
         let (id, map) = Self::open_by_name("blocked")?;
         Ok(Self {

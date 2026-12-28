@@ -10,14 +10,8 @@ fn a_block_reaches_the_kernel_map_and_can_be_lifted() {
     let iface = std::env::var("TFPS_XDP_IFACE").unwrap_or_else(|_| "lo".to_string());
     let ip = Ipv4Addr::new(198, 51, 100, 42);
 
-    let mut enforcer = Enforcer::attach(
-        Path::new("/nonexistent/tfps-drop"),
-        Path::new(&obj),
-        &iface,
-        &[5999],
-        false,
-    )
-    .expect("attach XDP");
+    let mut enforcer =
+        Enforcer::attach(None, Path::new(&obj), &iface, &[5999], false).expect("attach XDP");
     enforcer.block(ip, 60).expect("block in the kernel map");
     assert_eq!(enforcer.blocked_count(), 1, "one source is condemned");
 

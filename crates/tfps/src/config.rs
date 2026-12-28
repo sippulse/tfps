@@ -123,6 +123,8 @@ pub struct Config {
     #[serde(default)]
     pub reapply_manual_bans: bool,
     pub xdp_obj: Option<PathBuf>,
+    /// A pinned map another XDP program enforces, to write blocks into instead of
+    /// loading our own program. Never assumed: unset means our own.
     pub drop_map: Option<PathBuf>,
 }
 
