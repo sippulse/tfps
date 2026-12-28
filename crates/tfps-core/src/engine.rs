@@ -843,14 +843,24 @@ impl Engine {
                     }
                 }
             } else if r.is_digest_challenge() || (is_register && r.status == 403) {
-                // Some softswitches refuse a wrong password with `403` instead of another
-                // challenge. Only for REGISTER: on an INVITE it is a routing answer.
+                // A second challenge means a wrong password. A `403` may mean that
+                // (chan_sip), or a rule with nothing to do with it: too many devices, a
+                // suspended account, an address outside an ACL. Only for REGISTER: on an
+                // INVITE it is a routing answer.
                 self.stats.auth_failures += 1;
                 let aor = aor.unwrap_or(0);
+                let record = if r.is_digest_challenge() {
+                    AuthFailures::record
+                } else {
+                    AuthFailures::record_ambiguous
+                };
                 if proven {
-                    let (failures, exceeded) =
-                        st.proven_failures
-                            .record(aor, now.0, AUTH_FAILURE_WINDOW_SECS);
+                    let (failures, exceeded) = record(
+                        &mut st.proven_failures,
+                        aor,
+                        now.0,
+                        AUTH_FAILURE_WINDOW_SECS,
+                    );
                     if exceeded {
                         return Decision::AuthFailure {
                             failures,
@@ -859,8 +869,7 @@ impl Engine {
                     }
                 }
                 let (failures, exceeded) =
-                    st.auth_failures
-                        .record(aor, now.0, AUTH_FAILURE_WINDOW_SECS);
+                    record(&mut st.auth_failures, aor, now.0, AUTH_FAILURE_WINDOW_SECS);
                 if exceeded {
                     return Decision::AuthFailure {
                         failures,
@@ -2129,19 +2138,64 @@ mod tests {
     }
 
     #[test]
-    fn a_403_to_a_credentialed_register_is_a_rejection() {
+    fn a_403_to_a_credentialed_register_counts_towards_the_total_only() {
+        // A server that refuses wrong passwords with 403: the guesser is still caught.
         let mut e = engine();
-        let d = (0..5)
-            .map(|n| exchange(&mut e, n, true, 403, n))
-            .last()
-            .unwrap();
-        assert!(matches!(d, Decision::AuthFailure { .. }), "{d:?}");
+        let v: Vec<_> = (0..20).map(|n| exchange(&mut e, n, true, 403, n)).collect();
+        assert!(
+            v[..19]
+                .iter()
+                .all(|d| !matches!(d, Decision::AuthFailure { .. })),
+            "{v:?}"
+        );
+        assert!(
+            matches!(v[19], Decision::AuthFailure { failures: 20, .. }),
+            "{v:?}"
+        );
         // Without a credential it says nothing about a password.
         let mut e = engine();
-        for n in 0..20 {
+        for n in 0..30 {
             exchange(&mut e, n, false, 403, n);
         }
         assert_eq!(e.stats.auth_failures, 0);
+    }
+
+    #[test]
+    fn a_phone_refused_by_policy_every_minute_is_not_blocked() {
+        let mut e = engine();
+        for n in 0..240 {
+            let d = exchange(&mut e, n, true, 403, n * 60);
+            assert!(!matches!(d, Decision::AuthFailure { .. }), "{n}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn mixing_403_with_401_does_not_hide_wrong_passwords() {
+        // Refusals by policy must not push out, or dilute, the unambiguous rejections.
+        let mut e = engine();
+        let mut fired = None;
+        for n in 0..10 {
+            let status = if n % 2 == 0 { 403 } else { 401 };
+            if matches!(
+                exchange(&mut e, n, true, status, n),
+                Decision::AuthFailure { .. }
+            ) {
+                fired = Some(n);
+                break;
+            }
+        }
+        assert_eq!(fired, Some(9), "the fifth 401 fires as before");
+    }
+
+    #[test]
+    fn a_success_forgets_the_403s_of_that_account() {
+        let mut e = engine();
+        for n in 0..19 {
+            exchange(&mut e, n, true, 403, n);
+        }
+        exchange(&mut e, 100, true, 200, 20);
+        let d = exchange(&mut e, 101, true, 403, 21);
+        assert!(!matches!(d, Decision::AuthFailure { .. }), "{d:?}");
     }
 
     #[test]

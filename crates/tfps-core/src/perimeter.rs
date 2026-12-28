@@ -555,6 +555,9 @@ impl<const N: usize> RegProbes<N> {
 #[derive(Debug, Clone, Default)]
 pub struct AuthFailures(Recent<AUTH_FAILURES_TOTAL_TO_BLOCK>);
 
+/// Tags an entry of [`AuthFailures`] as ambiguous, so it is not counted with its AOR's own.
+const AMBIGUOUS: u64 = 1 << 63;
+
 impl AuthFailures {
     /// Records a rejection for `aor`. Reports the count that matters — the total once it
     /// reached its own threshold, this AOR's otherwise — and whether it condemns.
@@ -568,9 +571,17 @@ impl AuthFailures {
         (n as u32, n >= AUTH_FAILURES_TO_BLOCK)
     }
 
-    /// Forgets the failures for one accepted AOR.
+    /// Records a refusal that may not be about the password. It counts towards the total
+    /// and never towards this AOR's own threshold.
+    pub fn record_ambiguous(&mut self, aor: u64, now: u32, span: u32) -> (u32, bool) {
+        self.0.push(aor ^ AMBIGUOUS, now, span);
+        let total = self.0.len;
+        (total as u32, total >= AUTH_FAILURES_TOTAL_TO_BLOCK)
+    }
+
+    /// Forgets the failures for one accepted AOR, ambiguous ones included.
     pub fn clear_aor(&mut self, aor: u64) {
-        self.0.retain(|(a, _)| *a != aor);
+        self.0.retain(|(a, _)| *a != aor && *a != aor ^ AMBIGUOUS);
     }
 }
 

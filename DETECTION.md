@@ -311,8 +311,11 @@ which no response can still be matched). The entry is **claimed on the first mat
 response from the request's destination**, so a retransmitted `401` counts once and a
 forged response from another address is ignored.
 
-A `403` to a credentialed `REGISTER` counts too: some softswitches refuse a wrong password
-that way.
+A `403` to a credentialed `REGISTER` is ambiguous. Asterisk's `chan_sip` refuses a wrong
+password that way, but `403` is also how servers enforce a device limit, a suspended account
+or an ACL. So it counts towards the total of 20 and never towards the 5 of one account: a
+phone refused every minute is not blocked, and a guesser is caught at the 20th try. Several
+refused phones behind one address can still reach the total; `ignoreip` is for them.
 
 #### Who really sent it
 

@@ -37,7 +37,8 @@ To try it first, run with `--no-enforce` for a few days and read the `WOULD BLOC
 - Messages that softswitches accept but TFPS skipped are now read: leading blank lines,
   lower-case versions, extra spaces, bytes that are not UTF-8.
 - Folded headers in responses no longer hide a failed login.
-- `403` to a REGISTER with credentials counts as a rejected login.
+- `403` to a REGISTER with credentials counts as a rejected login, towards the total only: it
+  can also mean a device limit or a suspended account.
 - A valid account can no longer hide extension scanning from the same source.
 
 ### Security: wrongful blocks
