@@ -99,7 +99,7 @@ configured on the softswitch at all.
 
 ---
 
-## Status — v0.3.1
+## Status — v0.4.0
 
 | working | not yet |
 |---|---|
@@ -636,6 +636,8 @@ licence, without warranty of any kind.
 - [`DETECTION.md`](DETECTION.md) — how a packet is examined, test by test, in code order
 - [`SPEC.md`](SPEC.md) — the architecture and the decisions (§6 superseded by the doc above)
 - [`CONTEXT.md`](CONTEXT.md) — the vocabulary, normative for code and documentation
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed, and what to check before upgrading
+- [`SECURITY.md`](SECURITY.md) — how to report a vulnerability privately
 
 ## Star the project
 

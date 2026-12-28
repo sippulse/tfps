@@ -13,7 +13,7 @@
 #                                   and needs TFPS_SHA256=<hex>, or a .sha256 beside it
 #   2. a checkout                   when this script is run as packaging/install.sh of one
 #   3. the source of master         only with TFPS_FROM_SOURCE=1
-#   4. the GitHub release           TFPS_VERSION=latest (default) or a tag such as v0.3.1
+#   4. the GitHub release           TFPS_VERSION=latest (default) or a tag such as v0.4.0
 #
 # Everything is idempotent: run it again to upgrade. /etc/tfps/config.json is written
 # only when absent and is never overwritten. INSTALL.md has the long version.
