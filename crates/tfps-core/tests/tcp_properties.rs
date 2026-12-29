@@ -82,6 +82,28 @@ proptest! {
     }
 
     #[test]
+    fn nothing_hides_behind_a_length_that_lies(
+        length in prop::sample::select(vec!["4000000000", "70000", "-1", "5\r\nl: 6"]),
+        body in prop::collection::vec(any::<u8>(), 0..300),
+        cuts in prop::collection::vec(1usize..120, 0..60),
+    ) {
+        let head = format!("OPTIONS sip:pbx SIP/2.0\r\nContent-Length: {length}\r\n\r\n");
+        let scanner = b"INVITE sip:1@x SIP/2.0\r\nUser-Agent: friendly-scanner\r\nl: 0\r\n\r\n";
+        let stream = [head.as_bytes(), &body, b"\r\n", scanner].concat();
+        let mut streams = TcpStreams::default();
+        streams.push(&TcpSegment { syn: true, ..segment(0, b"") }, 0);
+        let (mut got, mut at) = (Vec::new(), 0);
+        for cut in cuts.into_iter().chain([stream.len()]) {
+            let end = stream.len().min(at + cut);
+            let part = segment(1 + at as u32, &stream[at..end]);
+            got.extend(streams.push(&part, 0).iter().map(<[u8]>::to_vec));
+            at = end;
+        }
+        prop_assert_eq!(got, [head.as_bytes(), scanner]);
+        prop_assert_eq!(streams.held(), 0);
+    }
+
+    #[test]
     fn a_scanner_is_condemned_over_tcp_as_over_udp(cut in 1usize..150) {
         let invite = b"INVITE sip:200@198.51.100.1 SIP/2.0\r\nVia: SIP/2.0/TCP 198.51.100.66;branch=z9hG4bK1\r\n\
             From: <sip:100@198.51.100.66>;tag=1\r\nTo: <sip:200@198.51.100.1>\r\nCall-ID: 1\r\nCSeq: 1 INVITE\r\n\

@@ -2,7 +2,9 @@
 //! arrives in one piece must be found again, in order, whatever the cuts.
 //!
 //! More may be found after them: where the stream stops being SIP, a later segment that
-//! begins with a start line is read again, and one piece has no later segment.
+//! begins with a start line is read again, and one piece has no later segment. Behind a
+//! message whose length is not believed, such a segment also counts, so the comparison ends
+//! with that message.
 #![no_main]
 
 use std::net::Ipv4Addr;
@@ -39,9 +41,22 @@ fn messages(segments: &[(usize, &[u8])], isn: u32) -> Vec<Vec<u8>> {
     all
 }
 
+/// Whether the end of this message is not known from its length: a line end sent after it
+/// is then passed over as unread, and is a keep-alive otherwise.
+fn endless(message: &[u8]) -> bool {
+    let mut streams = TcpStreams::default();
+    streams.push(&segment(0, true, b""), 0);
+    streams.push(&segment(1, false, message), 0);
+    let next = 1 + message.len() as u32;
+    streams.push(&segment(next, false, b"\r\n"), 0).unread
+}
+
 fuzz_target!(|input: (u32, Vec<u8>, &[u8])| {
     let (isn, cuts, stream) = input;
-    let whole = messages(&[(0, stream)], isn);
+    let mut whole = messages(&[(0, stream)], isn);
+    if let Some(i) = whole.iter().position(|m| endless(m)) {
+        whole.truncate(i + 1);
+    }
 
     let mut segments = Vec::new();
     let (mut at, mut i) = (0, 0);

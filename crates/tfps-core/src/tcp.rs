@@ -7,7 +7,9 @@
 //!
 //! It only listens, so it cannot ask for what it missed. A connection that was open before
 //! TFPS started, or that lost a segment on the way to the capture, is picked up again at
-//! the next segment that begins with a SIP start line.
+//! the next segment that begins with a SIP start line. Behind a message whose length makes
+//! no sense, or is more than is kept here, the next start line counts as well, wherever it
+//! is: one bad `Content-Length` must not hide the rest of the connection.
 //!
 //! Every bound here is a bound on what a sender can make this process hold. Past them a
 //! connection is forgotten, which costs at most the message being assembled. What a sender
@@ -21,9 +23,11 @@ use std::ops::Range;
 
 use crate::net::TcpSegment;
 
-/// The longest message put together, the most a UDP datagram could carry. A longer body is
-/// skipped and its headers are still judged.
+/// The longest message put together, the most a UDP datagram could carry. Of a longer one
+/// the headers are still judged and the body is skipped.
 pub const MAX_MESSAGE: usize = 65_535;
+/// The longest start line looked for in a skipped body, when it arrives in pieces.
+const MAX_START_LINE: usize = 8 * 1024;
 /// How long a missing segment is waited for. A sender retransmits well within it.
 pub const GAP_MS: u64 = 1_000;
 /// Segments kept for one connection while an earlier one is missing.
@@ -168,6 +172,23 @@ impl Flow {
         }
     }
 
+    /// Whether this segment, the next one, begins a message inside a body that is being
+    /// skipped. [`Frame::cut`] sees the start lines that follow a line end; this is for one
+    /// that follows anything else but has a segment of its own.
+    fn restarts_with(&self, payload: &[u8]) -> bool {
+        let skip = self.frame.skip.saturating_sub(self.partial.len());
+        let Some(end) = memchr::memchr(b'\n', &payload[..skip.min(payload.len())]) else {
+            return false;
+        };
+        if self.partial.is_empty() || !is_start_line(&payload[..end]) {
+            return false;
+        }
+        // Not when it only completes a start line that began in an earlier segment.
+        let line = [&self.partial, &payload[..end]].concat();
+        let method = line.split(|b| *b == b' ').next().unwrap_or_default();
+        !(is_start_line(&line) && method.iter().all(u8::is_ascii_uppercase))
+    }
+
     /// Appends to `partial` every waiting segment that now follows.
     fn drain(&mut self) {
         while let Some(i) = self
@@ -193,7 +214,8 @@ struct Frame {
     searched: usize,
     /// Length of the message, once its headers are complete.
     total: Option<usize>,
-    /// Body bytes still to be thrown away.
+    /// Bytes still to be passed over: a body too long to keep, or without end when its
+    /// length is not known.
     skip: usize,
 }
 
@@ -206,9 +228,12 @@ impl Frame {
     fn cut(&mut self, data: &[u8], found: &mut Vec<Range<usize>>) -> Result<usize, NotSip> {
         let mut pos = 0;
         loop {
-            let skipped = self.skip.min(data.len() - pos);
-            self.skip -= skipped;
-            pos += skipped;
+            if self.skip > 0 {
+                pos += self.pass_over(&data[pos..]);
+                if self.skip > 0 {
+                    return Ok(pos);
+                }
+            }
             if !self.start_line {
                 // Keep-alives and stray line ends between messages.
                 while self.searched == 0 && matches!(data.get(pos), Some(b'\r' | b'\n')) {
@@ -234,19 +259,15 @@ impl Frame {
                     };
                     match content_length(&rest[..end]) {
                         Some(body) if end + body <= MAX_MESSAGE => end + body,
-                        Some(body) => {
+                        body => {
+                            // Where it ends is anyone's guess, but what it says is not.
                             found.push(pos..pos + end);
                             pos += end;
                             *self = Self {
-                                skip: body,
+                                skip: body.unwrap_or(usize::MAX),
                                 ..Self::default()
                             };
                             continue;
-                        }
-                        None => {
-                            // Where it ends is anyone's guess, but what it says is not.
-                            found.push(pos..pos + end);
-                            return Err(NotSip);
                         }
                     }
                 }
@@ -259,6 +280,28 @@ impl Frame {
             pos += total;
             *self = Self::default();
         }
+    }
+
+    /// How much of `data` to pass over while skipping: up to the end of the body or to a
+    /// start line inside it, whichever comes first. `skip` is 0 once either was reached.
+    fn pass_over(&mut self, data: &[u8]) -> usize {
+        let body = &data[..self.skip.min(data.len())];
+        let mut line = 0;
+        while let Some(i) = memchr::memchr(b'\n', &body[line.max(self.searched)..]) {
+            let end = line.max(self.searched) + i;
+            if is_start_line(&body[line..end]) {
+                *self = Self::default();
+                return line;
+            }
+            line = end + 1;
+        }
+        // The last line may be a start line whose rest has not arrived.
+        let rest = body.len() - line;
+        let wait = body.len() < self.skip && rest <= MAX_START_LINE;
+        let passed = if wait { line } else { body.len() };
+        self.searched = if wait { rest } else { 0 };
+        self.skip -= passed;
+        passed
     }
 
     /// Where the headers end, past the empty line; `None` when that has not arrived.
@@ -419,6 +462,7 @@ impl TcpStreams {
                     flow.resume();
                 }
             }
+            Sync::Known if ahead == 0 && flow.restarts_with(seg.payload) => flow.start_at(seq),
             Sync::Seeking if begins_message(seg.payload) => flow.start_at(seq),
             Sync::Seeking if seg.payload.first().is_some_and(|b| *b < b' ' && *b >= 0x14) => {
                 // A TLS record, on a connection older than this process.
@@ -469,8 +513,11 @@ impl TcpStreams {
                 result.data = &self.joined;
                 cut
             };
-            if cut.is_err() {
+            // Bytes passed over are not judged, and are counted like any other blind spot.
+            if cut.is_err() || flow.frame.skip > 0 {
                 result.unread = self.found.is_empty();
+            }
+            if cut.is_err() {
                 flow.lose();
             }
         }
@@ -641,13 +688,65 @@ mod tests {
     }
 
     #[test]
+    fn a_length_that_lies_does_not_hide_what_follows() {
+        let bad = |l: &str| format!("OPTIONS sip:1@x SIP/2.0\r\nContent-Length: {l}\r\n\r\n");
+        for l in ["4000000000", "70000", "-1", "99999999999999999999"] {
+            for body in ["", "abc\r\n", "a b c\r\n\r\nd\n"] {
+                let head = bad(l);
+                let all = format!("{head}{body}{SCANNER}{OPTIONS}");
+                let sent = [head.as_str(), SCANNER, OPTIONS];
+                // In one segment, and cut anywhere behind the headers.
+                for at in head.len()..all.len() {
+                    let mut s = TcpStreams::default();
+                    open(&mut s, 0);
+                    let mut got = read(&mut s, 1, &all[..at], 0);
+                    got.extend(read(&mut s, 1 + at as u32, &all[at..], 0));
+                    assert_eq!(got, sent, "{l}, cut at {at}");
+                }
+                // One byte per segment.
+                let mut s = TcpStreams::default();
+                open(&mut s, 0);
+                let got: Vec<_> = (0..all.len())
+                    .flat_map(|i| read(&mut s, 1 + i as u32, &all[i..=i], 0))
+                    .collect();
+                assert_eq!(got, sent, "{l}, byte by byte");
+                assert_eq!(s.held(), 0);
+            }
+            // No line end before the next message, but it has a segment of its own.
+            for body in ["not a line", "abc"] {
+                let mut s = TcpStreams::default();
+                open(&mut s, 0);
+                let head = format!("{}{body}", bad(l));
+                assert_eq!(read(&mut s, 1, &head, 0), [bad(l)]);
+                let seq = 1 + head.len() as u32;
+                assert_eq!(read(&mut s, seq, SCANNER, 0), [SCANNER], "{l}, {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_passed_over_is_reported_and_not_kept() {
+        let mut s = TcpStreams::default();
+        open(&mut s, 0);
+        let head = "INVITE sip:1@x SIP/2.0\r\nContent-Length: 4000000000\r\n\r\n";
+        assert_eq!(read(&mut s, 1, head, 0), [head]);
+        let noise = "x".repeat(1_000);
+        for i in 0..100 {
+            let seq = 1 + (head.len() + i * noise.len()) as u32;
+            let m = s.push(&segment(seq, noise.as_bytes()), 0);
+            assert!(m.unread && m.iter().count() == 0);
+            assert!(s.held() <= MAX_START_LINE);
+        }
+    }
+
+    #[test]
     fn a_body_too_long_to_keep_is_skipped_and_the_next_message_read() {
         let mut s = TcpStreams::default();
         open(&mut s, 0);
         let head = "INVITE sip:1@x SIP/2.0\r\nContent-Length: 70000\r\n\r\n";
         assert_eq!(read(&mut s, 1, head, 0), [head]);
         let seq = 1 + head.len() as u32;
-        assert!(read(&mut s, seq, &OPTIONS.repeat(2_000)[..60_000], 0).is_empty());
+        assert!(read(&mut s, seq, &"a line\r\n".repeat(7_500), 0).is_empty());
         let rest = format!("{}{SCANNER}", "x".repeat(10_000));
         assert_eq!(read(&mut s, seq + 60_000, &rest, 0), [SCANNER]);
         assert_eq!(s.held(), 0);
