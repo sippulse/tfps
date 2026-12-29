@@ -29,7 +29,7 @@ Two layers, and the first is the product:
   research-grade layer, not a guarantee.
 
 > **Not a guarantee. Use at your own risk.** TFPS sees SIP on the wire only. It cannot detect
-> every fraud type (SIP over TLS/TCP content, IPv6, billing or insider fraud, social
+> every fraud type (SIP over TLS content, IPv6, billing or insider fraud, social
 > engineering, low-and-slow mimicry, fraud that never touches the network). Behavioural
 > detection is experimental and report-only by default. Source-level XDP blocking is opt-in
 > with `--enforce-behavioural`, and the forged SIP `603` is still missing. Validate it on your
@@ -104,8 +104,9 @@ configured on the softswitch at all.
 | working | not yet |
 |---|---|
 | `AF_PACKET` capture, no port bind | — |
-| XDP enforcement of perimeter blocks (native/generic) | SIP over TCP (detection) |
-| perimeter: user-agent, URI injection, failed auth | IPv6, SIP over TLS |
+| SIP over UDP and over TCP, read and judged alike | IPv6, SIP over TLS |
+| XDP enforcement of perimeter blocks (native/generic) | — |
+| perimeter: user-agent, URI injection, failed auth | — |
 | APIBAN, background-synced and persisted | call-duration signal via `BYE` |
 | `ignoreip`, with the host's own addresses always exempt | day-31 activation confirmation |
 | four-arm behavioural detector, self-calibrating | |
@@ -410,7 +411,7 @@ because argv is visible to local users and shell history.
 ## Building
 
 ```sh
-cargo test                                                   # ~440 tests
+cargo test                                                   # ~455 tests
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
@@ -441,6 +442,9 @@ mkdir -p corpus/sip_differential
 cargo fuzz run --fuzz-dir . sip_differential corpus/sip_differential seeds/sip_differential \
   -- -dict=sip.dict -max_total_time=300
 ```
+
+A second target, `tcp_segments`, cuts, shuffles and repeats a TCP stream and checks that the
+same messages come out. Run it the same way, with its own `corpus/` and `seeds/` directories.
 
 ---
 
@@ -585,7 +589,7 @@ Under another product's shared drop map there is no ring buffer, and the startup
 says `dropped traffic : NOT observable` rather than reporting nothing.
 
 Silence is an alarm, not normality: TFPS complains when it stops seeing traffic, when there
-is SIP on IPv6/TCP it cannot inspect, when no signature has matched in thousands of messages,
+is traffic on IPv6 or TCP it cannot inspect, when no signature has matched in thousands of messages,
 and when credentials are presented with no challenge ever seen.
 
 ---
@@ -609,12 +613,12 @@ Documented, not engineered away — a limitation stated plainly beats one that f
 
 | not handled | why |
 |---|---|
-| **SIP over TLS** | encrypted payload; only metadata and IP reputation remain |
-| **SIP over TCP — detection** | L7 reassembly is not implemented; content is not parsed. **Enforcement covers TCP** on the ports you list: a condemned source is dropped in XDP on those ports too, so add 5061 if you want TLS/TCP covered — new attacks over TCP/TLS are still not *detected* on the wire |
+| **SIP over TLS** | encrypted payload; only metadata and IP reputation remain. **Enforcement still covers it** on the ports you list: a condemned source is dropped in XDP there too, so add 5061 — but new attacks over TLS are not *detected* on the wire |
+| **SIP over TCP, deliberately obscured** | TFPS puts the segments of a connection back in order, but it only listens. A sender that crafts segments the softswitch rejects and TFPS does not (a wrong checksum, for one) can hide a message from it. A connection already open when TFPS starts is read from its next message on |
 | **IPv6** | the capture takes `ETH_P_IP` only; counted and warned about |
 | **IPv4 fragments** | not reassembled; any fragment (MF or offset) is counted and never judged. The softswitch may still reassemble the real message |
 | **802.1Q/QinQ tagged SIP** | XDP checks for EtherType 0x0800; run the tap on an untagged interface, or add tag handling before relying on enforcement there |
-| **spoofed source IP** | UDP source addresses are forgeable. Deploy BCP38/BCP84 or uRPF; otherwise one spoofed packet can trip a one-way block against another address. The block map is also a 65,536-entry LRU that a spoofed-source flood can churn. `--no-enforce-one-way` (or `no_enforce_one_way: true`) keeps those verdicts report-only |
+| **spoofed source IP** | UDP source addresses are forgeable, and so is a lone TCP segment: TFPS does not check that the connection was ever accepted. Deploy BCP38/BCP84 or uRPF; otherwise one spoofed packet can trip a one-way block against another address. The block map is also a 65,536-entry LRU that a spoofed-source flood can churn. `--no-enforce-one-way` (or `no_enforce_one_way: true`) keeps those verdicts report-only |
 | **a broad international profile** | anomaly saturates by construction — a peer already calling 200 countries has no burst left |
 | **the first 30 days** | the behavioural layer's learning window, by design and announced |
 | **a low-and-slow mimic** | the residual gap no on-wire method closes — hence opt-in, TTL'd, unbannable |
@@ -626,7 +630,7 @@ Documented, not engineered away — a limitation stated plainly beats one that f
 
 **TFPS cannot catch every possible type of fraud.** It is one layer that sees SIP on the
 wire. It does not see billing, CRM, provisioning, identity, social engineering, insider
-fraud, or traffic it cannot parse (SIP over TLS, SIP over TCP content, IPv6). A determined
+fraud, or traffic it cannot parse (SIP over TLS, IPv6). A determined
 low-and-slow attacker can mimic a legitimate profile. Behavioural detection is experimental
 and report-only by default (source-level XDP blocking is opt-in); every verdict can be
 wrong.
