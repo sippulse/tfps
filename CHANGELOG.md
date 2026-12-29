@@ -5,9 +5,8 @@ Releases before 0.4.0 are described on the
 
 ## 0.4.0 (2027-01-05)
 
-A security release. It closes ways to avoid detection, ways to get a legitimate source
-blocked, and weaknesses in the installer. **Upgrading is recommended for everyone.**
-Details: GHSA-5w8h-vh3q-p35x. Thanks to ConnexCS for the report.
+Better failed-login detection, fewer wrongful blocks and a safer installer. It also fixes
+GHSA-5w8h-vh3q-p35x (moderate). Thanks to ConnexCS for the report.
 
 ### Before you upgrade
 
@@ -29,11 +28,11 @@ Details: GHSA-5w8h-vh3q-p35x. Thanks to ConnexCS for the report.
 
 To try it first, run with `--no-enforce` for a few days and read the `WOULD BLOCK` lines.
 
-### Security: detection
+### Detection
 
+- Failed logins are also counted in total, so rotating accounts no longer avoids the limit.
 - A full peer table no longer switches off the login and registration-scan rules for new
   sources. The least useful entries make room.
-- Failed logins are also counted in total, so rotating accounts no longer avoids the limit.
 - Messages that softswitches accept but TFPS skipped are now read: leading blank lines,
   lower-case versions, extra spaces, bytes that are not UTF-8.
 - Folded headers in responses no longer hide a failed login.
@@ -41,7 +40,7 @@ To try it first, run with `--no-enforce` for a few days and read the `WOULD BLOC
   can also mean a device limit or a suspended account.
 - A valid account can no longer hide extension scanning from the same source.
 
-### Security: wrongful blocks
+### Wrongful blocks
 
 - Caller names, ordinary host names and telephone parameters such as `;npdi` no longer
   match the injection and scanner rules.
@@ -49,7 +48,7 @@ To try it first, run with `--no-enforce` for a few days and read the `WOULD BLOC
 - A shorter block no longer replaces a longer one, and blocks last the right time on a host
   that was suspended, such as a paused virtual machine.
 
-### Security: installer, feed and service
+### Installer, feed and service
 
 - The installer ignores the current directory unless it was run from a checkout. Tarballs
   from a URL need https and a checksum.
