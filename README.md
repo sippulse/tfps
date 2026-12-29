@@ -410,7 +410,7 @@ because argv is visible to local users and shell history.
 ## Building
 
 ```sh
-cargo test                                                   # ~317 tests
+cargo test                                                   # ~440 tests
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
@@ -430,6 +430,17 @@ export AR_x86_64_unknown_linux_musl="zig ar"
 The XDP program is written in C (`ebpf/tfps_xdp.c`) because only the kernel side needs LLVM.
 The installer compiles it against the running kernel's BTF; requires kernel **≥ 5.15** with
 BTF.
+
+The SIP parser is also fuzzed against the slower version it replaced: both must read every
+input the same way. This needs [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and
+the nightly toolchain named in `fuzz/rust-toolchain.toml`:
+
+```sh
+cd fuzz
+mkdir -p corpus/sip_differential
+cargo fuzz run --fuzz-dir . sip_differential corpus/sip_differential seeds/sip_differential \
+  -- -dict=sip.dict -max_total_time=300
+```
 
 ---
 

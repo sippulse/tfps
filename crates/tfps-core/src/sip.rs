@@ -171,9 +171,104 @@ fn param<'a>(value: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Matches a header name, accepting the compact form from RFC 3261 §20.
-fn header_is(name: &str, long: &str, compact: Option<&str>) -> bool {
-    name.eq_ignore_ascii_case(long) || compact.is_some_and(|c| name.eq_ignore_ascii_case(c))
+/// The lines of a message, ended by `\r\n` or by the bare `\n` some stacks send.
+///
+/// Splits where `str::lines` does, but finds the line ends with `memchr`: every byte of the
+/// headers is searched for one, so this search decides how fast the parser is.
+struct Lines<'a>(Option<&'a str>);
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let rest = self.0?;
+        let Some(end) = memchr::memchr(b'\n', rest.as_bytes()) else {
+            self.0 = None;
+            return Some(rest);
+        };
+        self.0 = Some(&rest[end + 1..]);
+        let line = &rest[..end];
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+}
+
+/// Splits a header line into its trimmed name and value; `None` when it has no colon.
+fn split_header(line: &str) -> Option<(&str, &str)> {
+    // A name is a few bytes long, so a plain loop finds the colon sooner than a search
+    // built for long text.
+    let colon = line.bytes().position(|b| b == b':')?;
+    Some((trim(&line[..colon]), trim(&line[colon + 1..])))
+}
+
+/// `str::trim`, with a shortcut for the usual header: at most one leading space, then
+/// visible ASCII at both ends. Anything else, Unicode whitespace included, takes the full
+/// path, so the result is always that of `str::trim`.
+fn trim(s: &str) -> &str {
+    let s = s.strip_prefix(' ').unwrap_or(s);
+    match s.as_bytes() {
+        [first, .., last] if first.is_ascii_graphic() && last.is_ascii_graphic() => s,
+        _ => s.trim(),
+    }
+}
+
+/// The headers this module reads; every other one is skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Header {
+    Via,
+    From,
+    To,
+    CallId,
+    CSeq,
+    UserAgent,
+    PAssertedIdentity,
+    Authorization,
+    ProxyAuthorization,
+}
+
+impl Header {
+    /// Recognises a header name in any case, or its compact form from RFC 3261 §20.
+    ///
+    /// The length is looked at first, so a header this module does not read costs at most
+    /// two comparisons.
+    fn from_name(name: &str) -> Option<Self> {
+        let candidates: &[Self] = match name.len() {
+            1 => {
+                return match name.as_bytes()[0].to_ascii_lowercase() {
+                    b'v' => Some(Self::Via),
+                    b'f' => Some(Self::From),
+                    b't' => Some(Self::To),
+                    b'i' => Some(Self::CallId),
+                    _ => None,
+                }
+            }
+            2 => &[Self::To],
+            3 => &[Self::Via],
+            4 => &[Self::From, Self::CSeq],
+            7 => &[Self::CallId],
+            10 => &[Self::UserAgent],
+            13 => &[Self::Authorization],
+            19 => &[Self::PAssertedIdentity, Self::ProxyAuthorization],
+            _ => return None,
+        };
+        candidates
+            .iter()
+            .copied()
+            .find(|h| name.eq_ignore_ascii_case(h.label()))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Via => "Via",
+            Self::From => "From",
+            Self::To => "To",
+            Self::CallId => "Call-ID",
+            Self::CSeq => "CSeq",
+            Self::UserAgent => "User-Agent",
+            Self::PAssertedIdentity => "P-Asserted-Identity",
+            Self::Authorization => "Authorization",
+            Self::ProxyAuthorization => "Proxy-Authorization",
+        }
+    }
 }
 
 /// A SIP response.
@@ -273,11 +368,11 @@ pub fn parse(buf: &[u8]) -> Option<Message<'_>> {
     if text.starts_with("SIP/") {
         return parse_response(text).map(Message::Response);
     }
-    parse_request(buf).map(|r| Message::Request(Box::new(r)))
+    parse_request_text(text).map(|r| Message::Request(Box::new(r)))
 }
 
 fn parse_response(text: &str) -> Option<Response<'_>> {
-    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
+    let mut lines = Lines(Some(text));
     let status_line = lines.next()?;
     let mut parts = status_line.split(' ');
     let _version = parts.next()?;
@@ -294,22 +389,17 @@ fn parse_response(text: &str) -> Option<Response<'_>> {
         if line.starts_with(' ') || line.starts_with('\t') {
             return None;
         }
-        let Some((name, value)) = line.split_once(':') else {
+        let Some((name, value)) = split_header(line) else {
             continue;
         };
-        let (name, value) = (name.trim(), value.trim());
-        if via.is_none() && header_is(name, "Via", Some("v")) {
-            via = Some(value);
-        } else if header_is(name, "Call-ID", Some("i")) {
-            if call_id.is_some() {
-                return None;
+        match Header::from_name(name) {
+            Some(Header::Via) => {
+                via.get_or_insert(value);
             }
-            call_id = Some(value);
-        } else if header_is(name, "CSeq", None) {
-            if cseq.is_some() {
-                return None;
-            }
-            cseq = Some(value);
+            Some(Header::CallId) if call_id.is_none() => call_id = Some(value),
+            Some(Header::CSeq) if cseq.is_none() => cseq = Some(value),
+            Some(Header::CallId | Header::CSeq) => return None,
+            _ => {}
         }
     }
     Some(Response {
@@ -328,9 +418,11 @@ fn parse_response(text: &str) -> Option<Response<'_>> {
 pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
     // SIP headers are ASCII in practice. A non-UTF-8 payload is junk or is not SIP; the
     // handling is the same either way: not this system's business.
-    let text = core::str::from_utf8(buf).ok()?;
+    parse_request_text(core::str::from_utf8(buf).ok()?)
+}
 
-    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
+fn parse_request_text(text: &str) -> Option<Request<'_>> {
+    let mut lines = Lines(Some(text));
     let request_line = lines.next()?;
 
     let mut parts = request_line.split(' ');
@@ -357,20 +449,9 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         duplicate: None,
     };
 
-    #[derive(Clone, Copy)]
-    enum Last {
-        Via,
-        From,
-        To,
-        CallId,
-        CSeq,
-        UserAgent,
-        PAsserted,
-        Authorization,
-    }
-
-    let mut last: Option<Last> = None;
-    let mut auth_name: Option<&'static str> = None;
+    // The header a continuation line would extend: the previous one, if it was kept.
+    let mut last: Option<Header> = None;
+    let mut credential: Option<Header> = None;
 
     for line in lines {
         if line.is_empty() {
@@ -378,107 +459,56 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         }
         if line.starts_with(' ') || line.starts_with('\t') {
             req.folded = true;
-            let part = line.trim();
-            match last {
-                Some(Last::Via) => append(&mut req.via, part),
-                Some(Last::From) => append(&mut req.from, part),
-                Some(Last::To) => append(&mut req.to, part),
-                Some(Last::CallId) => append(&mut req.call_id, part),
-                Some(Last::CSeq) => append(&mut req.cseq, part),
-                Some(Last::UserAgent) => append(&mut req.user_agent, part),
-                Some(Last::PAsserted) => append(&mut req.p_asserted_identity, part),
-                Some(Last::Authorization) => append(&mut req.authorization, part),
-                None => {}
+            if let Some(header) = last {
+                append(field_mut(&mut req, header), line.trim());
             }
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
-            last = None;
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-
-        // Only the topmost Via matters: it is what the response reuses. A second Via is
-        // legal (proxies append them), so it is ignored rather than called ambiguous.
-        if header_is(name, "Via", Some("v")) {
-            if req.via.is_none() {
-                req.via = Some(Cow::Borrowed(value));
-                last = Some(Last::Via);
-            } else {
-                last = None; // a continuation of the ignored Via is not the topmost one
-            }
-            continue;
-        }
-
-        let field = if header_is(name, "From", Some("f")) {
-            Some((Last::From, "From"))
-        } else if header_is(name, "To", Some("t")) {
-            Some((Last::To, "To"))
-        } else if header_is(name, "Call-ID", Some("i")) {
-            Some((Last::CallId, "Call-ID"))
-        } else if header_is(name, "CSeq", None) {
-            Some((Last::CSeq, "CSeq"))
-        } else if header_is(name, "User-Agent", None) {
-            Some((Last::UserAgent, "User-Agent"))
-        } else if header_is(name, "P-Asserted-Identity", None) {
-            Some((Last::PAsserted, "P-Asserted-Identity"))
-        } else {
-            None
-        };
-
-        if let Some((kind, label)) = field {
-            let slot = match kind {
-                Last::From => &mut req.from,
-                Last::To => &mut req.to,
-                Last::CallId => &mut req.call_id,
-                Last::CSeq => &mut req.cseq,
-                Last::UserAgent => &mut req.user_agent,
-                Last::PAsserted => &mut req.p_asserted_identity,
-                Last::Via | Last::Authorization => unreachable!(),
-            };
-            if slot.is_some() {
-                req.duplicate.get_or_insert(label);
-                last = None;
-            } else {
-                *slot = Some(Cow::Borrowed(value));
-                last = Some(kind);
-            }
-            continue;
-        }
-
-        if header_is(name, "Authorization", None) || header_is(name, "Proxy-Authorization", None) {
-            let label = if header_is(name, "Authorization", None) {
-                "Authorization"
-            } else {
-                "Proxy-Authorization"
-            };
-            match auth_name {
-                Some(prev) if prev == label => {
-                    req.duplicate.get_or_insert(label);
-                    last = None;
-                }
-                Some(_) => {
-                    // Authorization and Proxy-Authorization are different credentials and
-                    // may legitimately coexist; the first is enough for presence.
-                    last = None;
-                }
-                None if req.authorization.is_none() => {
-                    req.authorization = Some(Cow::Borrowed(value));
-                    auth_name = Some(label);
-                    last = Some(Last::Authorization);
-                }
-                None => {
-                    last = None;
-                }
-            }
-            continue;
-        }
-
         last = None;
+        let Some((name, value)) = split_header(line) else {
+            continue;
+        };
+        let Some(header) = Header::from_name(name) else {
+            continue;
+        };
+
+        let field = field_mut(&mut req, header);
+        if field.is_none() {
+            *field = Some(Cow::Borrowed(value));
+            last = Some(header);
+            if matches!(header, Header::Authorization | Header::ProxyAuthorization) {
+                credential = Some(header);
+            }
+            continue;
+        }
+        match header {
+            // Only the topmost Via matters: it is what the response reuses. A second Via is
+            // legal (proxies append them), so it is ignored rather than called ambiguous.
+            Header::Via => {}
+            // Authorization and Proxy-Authorization are different credentials and may
+            // legitimately coexist; the first is enough for presence.
+            Header::Authorization | Header::ProxyAuthorization if credential != Some(header) => {}
+            _ => {
+                req.duplicate.get_or_insert(header.label());
+            }
+        }
     }
 
     Some(req)
+}
+
+/// Where a header's value is kept. The two credential headers share one field.
+fn field_mut<'r, 'a>(req: &'r mut Request<'a>, header: Header) -> &'r mut Option<Cow<'a, str>> {
+    match header {
+        Header::Via => &mut req.via,
+        Header::From => &mut req.from,
+        Header::To => &mut req.to,
+        Header::CallId => &mut req.call_id,
+        Header::CSeq => &mut req.cseq,
+        Header::UserAgent => &mut req.user_agent,
+        Header::PAssertedIdentity => &mut req.p_asserted_identity,
+        Header::Authorization | Header::ProxyAuthorization => &mut req.authorization,
+    }
 }
 
 /// Joins one folded continuation (RFC 3261 §7.3.1) into the previous header value.

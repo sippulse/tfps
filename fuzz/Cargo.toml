@@ -1,0 +1,29 @@
+[package]
+name = "tfps-fuzz"
+description = "cargo fuzz targets for what TFPS reads off the wire."
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace: cargo fuzz builds this package on its own, with the nightly
+# toolchain in rust-toolchain.toml.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+# cargo fuzz sets `--cfg fuzzing`; a plain check or clippy of this package does not.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+tfps-core = { path = "../crates/tfps-core" }
+
+[[bin]]
+name = "sip_differential"
+path = "fuzz_targets/sip_differential.rs"
+test = false
+doc = false
+bench = false

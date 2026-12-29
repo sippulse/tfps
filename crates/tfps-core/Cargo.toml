@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "TFPS core: SIP parsing, canonicalisation, novelty and verdict. No I/O."
 
+[dependencies]
+memchr = "2.8"
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true
