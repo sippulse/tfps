@@ -11,13 +11,18 @@
 //! after that is judged by [`tfps_core::egress::EgressFilter`], which drops forwarded
 //! and stacked-device copies.
 //!
-//! [`Merge`] keeps the two in order: every incoming frame already queued is handed out
-//! before a waiting outgoing one. A forwarded frame is queued on its way in before its
-//! copy is queued on the way out, so the egress filter always sees the original first.
+//! [`Merge`] keeps the two in the order the kernel saw them. It stamps every frame, in and
+//! out, with the same clock, so a request comes before its answer, an answer before the
+//! request that follows it, and a forwarded frame before its copy. Handing out one queue
+//! before the other does not do: in a burst, ten phones that registered were judged on ten
+//! requests while their `200`s were still waiting, and blocked as a scanner.
 
-use std::io::{self, Read};
+use std::io::{self, IoSliceMut};
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
+use nix::sys::socket::{recvmsg, setsockopt, sockopt, ControlMessageOwned, MsgFlags};
+use nix::sys::time::TimeSpec;
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 
 /// `AF_PACKET` on Linux; `socket2` has no constant for it.
@@ -87,17 +92,53 @@ pub enum Direction {
     Outgoing,
 }
 
+/// When the kernel saw a frame, in nanoseconds. Only compared with other stamps.
+pub type Stamp = i128;
+
 /// A non-blocking source of frames.
 pub trait Tap {
-    /// `Ok(None)` when nothing is waiting.
-    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
+    /// The length of the next frame and its stamp; `Ok(None)` when nothing is waiting.
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Option<Stamp>)>>;
 }
 
-/// Hands out incoming and outgoing frames in an order the egress filter can rely on.
+/// Largest IPv4 datagram.
+const MAX_FRAME: usize = 65_536;
+
+/// The next frame of one tap, read ahead so that it can be compared with the other's.
+struct Slot {
+    buf: Vec<u8>,
+    next: Option<(usize, Option<Stamp>)>,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            buf: vec![0; MAX_FRAME],
+            next: None,
+        }
+    }
+
+    fn fill(&mut self, tap: &mut impl Tap) -> io::Result<()> {
+        if self.next.is_none() {
+            self.next = tap.try_recv(&mut self.buf)?;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let (len, _) = self.next.take()?;
+        let n = len.min(buf.len());
+        buf[..n].copy_from_slice(&self.buf[..n]);
+        Some(n)
+    }
+}
+
+/// Hands out incoming and outgoing frames in the order the kernel saw them.
 pub struct Merge<I, O> {
     incoming: I,
     outgoing: Option<O>,
-    held: Option<Vec<u8>>,
+    next_in: Slot,
+    next_out: Slot,
 }
 
 impl<I: Tap, O: Tap> Merge<I, O> {
@@ -105,7 +146,8 @@ impl<I: Tap, O: Tap> Merge<I, O> {
         Self {
             incoming,
             outgoing,
-            held: None,
+            next_in: Slot::new(),
+            next_out: Slot::new(),
         }
     }
 
@@ -116,26 +158,24 @@ impl<I: Tap, O: Tap> Merge<I, O> {
 
     /// The next frame, or `None` when both sources are empty.
     pub fn poll(&mut self, buf: &mut [u8]) -> io::Result<Option<(Direction, usize)>> {
-        loop {
-            if let Some(n) = self.incoming.try_recv(buf)? {
-                return Ok(Some((Direction::Incoming, n)));
-            }
-            // The incoming queue is empty, so everything queued before the held frame
-            // was read has been handed out: it may go now.
-            if let Some(held) = self.held.take() {
-                let n = held.len().min(buf.len());
-                buf[..n].copy_from_slice(&held[..n]);
-                return Ok(Some((Direction::Outgoing, n)));
-            }
-            let Some(out) = self.outgoing.as_mut() else {
-                return Ok(None);
-            };
-            match out.try_recv(buf)? {
-                // Held, not returned: look at the incoming queue once more first.
-                Some(n) => self.held = Some(buf[..n].to_vec()),
-                None => return Ok(None),
-            }
+        // Outgoing first: whatever caused that frame was queued before it, so the incoming
+        // queue read next is sure to show it.
+        if let Some(out) = self.outgoing.as_mut() {
+            self.next_out.fill(out)?;
         }
+        self.next_in.fill(&mut self.incoming)?;
+        let outgoing_first = match (self.next_in.next, self.next_out.next) {
+            (Some((_, Some(i))), Some((_, Some(o)))) => o < i,
+            // A tie, or a kernel that gave no stamp: incoming first.
+            (Some(_), _) => false,
+            (None, _) => true,
+        };
+        let (direction, slot) = if outgoing_first {
+            (Direction::Outgoing, &mut self.next_out)
+        } else {
+            (Direction::Incoming, &mut self.next_in)
+        };
+        Ok(slot.take(buf).map(|n| (direction, n)))
     }
 
     /// The next frame, waiting up to `timeout`; `None` when nothing came.
@@ -162,30 +202,61 @@ impl<I: Tap, O: Tap> Merge<I, O> {
 const IDLE_STEP: Duration = Duration::from_millis(2);
 
 /// A packet socket read without blocking.
-pub struct SocketTap(Socket);
+pub struct SocketTap {
+    socket: Socket,
+    /// Room for the one control message asked for, the stamp.
+    control: Vec<u8>,
+}
+
+impl SocketTap {
+    fn new(socket: Socket) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        setsockopt(&socket, sockopt::ReceiveTimestampns, &true)?;
+        Ok(Self {
+            socket,
+            control: nix::cmsg_space!(TimeSpec),
+        })
+    }
+}
 
 impl Tap for SocketTap {
-    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Option<Stamp>)>> {
         loop {
-            match self.0.read(buf) {
-                Ok(n) => return Ok(Some(n)),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+            let mut iov = [IoSliceMut::new(buf)];
+            let got = recvmsg::<()>(
+                self.socket.as_raw_fd(),
+                &mut iov,
+                Some(&mut self.control),
+                MsgFlags::empty(),
+            );
+            match got {
+                Ok(msg) => {
+                    let stamp = msg.cmsgs().ok().and_then(|mut all| {
+                        all.find_map(|c| match c {
+                            ControlMessageOwned::ScmTimestampns(t) => Some(
+                                Stamp::from(t.tv_sec()) * 1_000_000_000 + Stamp::from(t.tv_nsec()),
+                            ),
+                            _ => None,
+                        })
+                    });
+                    return Ok(Some((msg.bytes, stamp)));
+                }
+                Err(nix::Error::EAGAIN) => return Ok(None),
+                Err(nix::Error::EINTR) => continue,
+                Err(e) => return Err(e.into()),
             }
         }
     }
 }
 
-/// The incoming socket, as TFPS always opened it.
+/// The incoming socket: every IPv4 frame the host receives.
 pub fn open_incoming() -> io::Result<SocketTap> {
     let s = Socket::new(
         Domain::from(AF_PACKET),
         Type::DGRAM,
         Some(Protocol::from(ETH_P_IP_BE)),
     )?;
-    s.set_nonblocking(true)?;
-    Ok(SocketTap(s))
+    SocketTap::new(s)
 }
 
 /// The outgoing socket: `ETH_P_ALL` narrowed by [`outgoing_ipv4_program`].
@@ -200,8 +271,7 @@ pub fn open_outgoing(lo_ifindex: u32) -> io::Result<SocketTap> {
         .map(|(code, jt, jf, k)| SockFilter::new(code, jt, jf, k))
         .collect();
     s.attach_filter(&prog)?;
-    s.set_nonblocking(true)?;
-    let mut tap = SocketTap(s);
+    let mut tap = SocketTap::new(s)?;
     // Frames queued between socket() and the filter went in unfiltered: discard them.
     let mut scratch = vec![0u8; 65_536];
     while tap.try_recv(&mut scratch)?.is_some() {}
@@ -345,40 +415,50 @@ mod tests {
         }
     }
 
-    type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
+    type Queue = Rc<RefCell<VecDeque<(Vec<u8>, Option<Stamp>)>>>;
 
     /// A fake tap over a shared queue, so one tap's read can enqueue on another.
     #[derive(Clone)]
     struct Fake {
         q: Queue,
-        on_read: Option<(Queue, Vec<u8>)>,
+        on_read: Option<(Queue, Vec<u8>, Stamp)>,
         fail: bool,
     }
 
     impl Fake {
         fn new(items: &[&[u8]]) -> Self {
             Self {
-                q: Rc::new(RefCell::new(items.iter().map(|i| i.to_vec()).collect())),
+                q: Rc::new(RefCell::new(
+                    items.iter().map(|i| (i.to_vec(), None)).collect(),
+                )),
                 on_read: None,
                 fail: false,
             }
         }
+
+        fn stamped(items: &[(&[u8], Stamp)]) -> Self {
+            let tap = Self::new(&[]);
+            tap.q
+                .borrow_mut()
+                .extend(items.iter().map(|(i, t)| (i.to_vec(), Some(*t))));
+            tap
+        }
     }
 
     impl Tap for Fake {
-        fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, Option<Stamp>)>> {
             if self.fail {
                 return Err(io::Error::other("tap broke"));
             }
-            let Some(item) = self.q.borrow_mut().pop_front() else {
+            let Some((item, stamp)) = self.q.borrow_mut().pop_front() else {
                 return Ok(None);
             };
-            if let Some((other, pkt)) = self.on_read.take() {
-                other.borrow_mut().push_back(pkt);
+            if let Some((other, pkt, at)) = self.on_read.take() {
+                other.borrow_mut().push_back((pkt, Some(at)));
             }
             let n = item.len().min(buf.len());
             buf[..n].copy_from_slice(&item[..n]);
-            Ok(Some(n))
+            Ok(Some((n, stamp)))
         }
     }
 
@@ -418,13 +498,49 @@ mod tests {
         // Reading the outgoing copy reveals that its incoming original has been queued
         // meanwhile: the original must still come out first.
         let incoming = Fake::new(&[]);
-        let mut outgoing = Fake::new(&[b"fwd"]);
-        outgoing.on_read = Some((incoming.q.clone(), b"orig".to_vec()));
+        let mut outgoing = Fake::stamped(&[(b"fwd", 11)]);
+        outgoing.on_read = Some((incoming.q.clone(), b"orig".to_vec(), 10));
         let mut m = Merge::new(incoming, Some(outgoing));
         assert_eq!(
             drain(&mut m),
             vec![(In, b"orig".to_vec()), (Out, b"fwd".to_vec())]
         );
+    }
+
+    #[test]
+    fn a_backlog_comes_out_in_the_order_the_kernel_saw_it() {
+        // Three phones registering one after another while the daemon was busy.
+        let mut m = Merge::new(
+            Fake::stamped(&[(b"reg1", 10), (b"reg2", 20), (b"reg3", 30)]),
+            Some(Fake::stamped(&[(b"ok1", 11), (b"ok2", 21), (b"ok3", 31)])),
+        );
+        let order: Vec<_> = drain(&mut m).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            order,
+            [b"reg1".as_slice(), b"ok1", b"reg2", b"ok2", b"reg3", b"ok3"]
+        );
+    }
+
+    #[test]
+    fn a_forwarded_copy_stamped_in_the_same_instant_follows_its_original() {
+        let mut m = Merge::new(
+            Fake::stamped(&[(b"orig", 10)]),
+            Some(Fake::stamped(&[(b"fwd", 10)])),
+        );
+        assert_eq!(
+            drain(&mut m),
+            vec![(In, b"orig".to_vec()), (Out, b"fwd".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_stamp_does_not_hold_anything_up() {
+        let mut m = Merge::new(
+            Fake::new(&[b"a", b"b"]),
+            Some(Fake::stamped(&[(b"x", 5), (b"y", 6)])),
+        );
+        let order: Vec<_> = drain(&mut m).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(order, [b"a".as_slice(), b"b", b"x", b"y"]);
     }
 
     #[test]
