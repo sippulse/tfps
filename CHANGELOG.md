@@ -3,7 +3,7 @@
 Releases before 0.4.0 are described on the
 [releases page](https://github.com/sippulse/tfps/releases).
 
-## 0.4.0 (not yet released)
+## 0.4.0 (2027-01-05)
 
 A security release. It closes ways to avoid detection, ways to get a legitimate source
 blocked, and weaknesses in the installer. **Upgrading is recommended for everyone.**
