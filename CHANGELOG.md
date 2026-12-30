@@ -3,7 +3,7 @@
 Releases before 0.4.0 are described on the
 [releases page](https://github.com/sippulse/tfps/releases).
 
-## 0.4.0 (2027-01-05)
+## 0.4.0 (2026-12-30)
 
 Better failed-login detection, fewer wrongful blocks and a safer installer. It also fixes
 GHSA-5w8h-vh3q-p35x (moderate). Thanks to ConnexCS for the report.
