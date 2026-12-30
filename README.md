@@ -99,7 +99,7 @@ configured on the softswitch at all.
 
 ---
 
-## Status — v0.4.0
+## Status — v0.5.0
 
 | working | not yet |
 |---|---|

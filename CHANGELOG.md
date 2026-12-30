@@ -3,12 +3,16 @@
 Releases before 0.4.0 are described on the
 [releases page](https://github.com/sippulse/tfps/releases).
 
-## Unreleased
+## 0.5.0 (2026-12-30)
+
+TFPS now reads SIP over TCP. Thanks to Norm Brandinger, who wrote it.
 
 ### Before you upgrade
 
 - **SIP over TCP is now judged**, by the same rules as UDP. Put trunks and other trusted
-  peers that use TCP in `ignoreip`, as you did for UDP.
+  peers that use TCP in `ignoreip`, as you did for UDP. To try it first, run with
+  `--no-enforce` for a few days and read the `WOULD BLOCK` lines.
+- Coming from 0.3.1 or older, read "Before you upgrade" under 0.4.0 too.
 
 ### Added
 
