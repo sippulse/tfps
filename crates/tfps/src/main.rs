@@ -25,8 +25,11 @@ use tfps_core::dialplan::DialPlan;
 use tfps_core::disposition::{disposition, is_one_way, Disposition};
 use tfps_core::egress::EgressFilter;
 use tfps_core::engine::{Decision, Engine, Mode};
-use tfps_core::net::{classify_other, parse_ipv4_udp, tcp_ports, NotUdp};
+use tfps_core::net::{
+    classify_other, parse_ipv4_tcp, parse_ipv4_udp, Unreadable, IPPROTO_TCP, IPPROTO_UDP,
+};
 use tfps_core::novelty::Timestamp;
+use tfps_core::tcp::TcpStreams;
 
 /// Where the APIBAN resume point is kept between runs.
 const APIBAN_ID_KEY: &str = "apiban_id";
@@ -795,6 +798,7 @@ fn main() -> ExitCode {
     };
     let mut sock = Merge::new(incoming, outgoing);
     let mut egress = EgressFilter::default();
+    let mut streams = TcpStreams::default();
     let mono = Instant::now();
 
     let mut buf = vec![0u8; BUF];
@@ -932,195 +936,197 @@ fn main() -> ExitCode {
         };
 
         let t = now();
-        // An outgoing frame counts only when it is UDP on a watched port and this host's
-        // own: a forwarded or stacked-device copy was already seen (`egress.rs`). The blind
-        // spot counters stay about incoming traffic, as they always were.
         let ms = mono.elapsed().as_millis() as u64;
-        let n = match (dir, parse_ipv4_udp(&buf[..n])) {
-            (Direction::Incoming, Some(d)) => {
-                if args.ports.contains(&d.dst_port) || args.ports.contains(&d.src_port) {
-                    egress.note_incoming(d.payload, ms);
-                }
-                n
-            }
-            (Direction::Incoming, None) => n,
-            (Direction::Outgoing, Some(d))
-                if (args.ports.contains(&d.dst_port) || args.ports.contains(&d.src_port))
-                    && egress.accept_outgoing(d.payload, ms) =>
-            {
-                n
-            }
-            (Direction::Outgoing, _) => 0,
+        let pkt = &buf[..n];
+        let on_port = |src, dst| args.ports.contains(&dst) || args.ports.contains(&src);
+        let datagram = parse_ipv4_udp(pkt);
+        let segment = match datagram {
+            Some(_) => None,
+            None => parse_ipv4_tcp(pkt),
         };
-        if n > 0 {
-            if parse_ipv4_udp(&buf[..n]).is_none() {
-                match classify_other(&buf[..n]) {
-                    NotUdp::Ipv6 => n_ipv6 += 1,
-                    // Only counts TCP **on the SIP ports**. Counting all TCP would include
-                    // the administrator's own SSH session, turning the warning into noise.
-                    NotUdp::Tcp => {
-                        if let Some((sp, dp)) = tcp_ports(&buf[..n]) {
-                            if args.ports.contains(&sp) || args.ports.contains(&dp) {
-                                n_tcp += 1;
-                            }
+        // The blind spot counters are about incoming traffic only.
+        if dir == Direction::Incoming && datagram.is_none() && segment.is_none() {
+            match classify_other(pkt) {
+                Unreadable::Ipv6 => n_ipv6 += 1,
+                Unreadable::LaterFragment => n_frag += 1,
+                Unreadable::Other => {}
+            }
+        }
+        // One datagram is one message; one segment completes any number of them.
+        let segment = segment
+            .filter(|s| on_port(s.src_port, s.dst_port))
+            .map(|s| (s, streams.push(&s, ms)));
+        if let Some((_, messages)) = &segment {
+            n_tcp += u64::from(messages.unread && dir == Direction::Incoming);
+        }
+        let messages = datagram
+            .filter(|d| on_port(d.src_port, d.dst_port))
+            .map(|d| hep::Observed {
+                src: d.src,
+                dst: d.dst,
+                src_port: d.src_port,
+                dst_port: d.dst_port,
+                proto: IPPROTO_UDP,
+                secs: 0,
+                usecs: 0,
+                payload: d.payload,
+            })
+            .into_iter()
+            .chain(segment.iter().flat_map(|(s, messages)| {
+                messages.iter().map(|payload| hep::Observed {
+                    src: s.src,
+                    dst: s.dst,
+                    src_port: s.src_port,
+                    dst_port: s.dst_port,
+                    proto: IPPROTO_TCP,
+                    secs: 0,
+                    usecs: 0,
+                    payload,
+                })
+            }));
+        for d in messages {
+            // An outgoing message counts only when it is this host's own: a forwarded or
+            // stacked-device copy was already seen (`egress.rs`).
+            match dir {
+                Direction::Incoming => egress.note_incoming(d.payload, ms),
+                Direction::Outgoing if egress.accept_outgoing(d.payload, ms) => {}
+                Direction::Outgoing => continue,
+            }
+            *seen_ports.entry(d.dst_port).or_insert(0) += 1;
+            if let Some((f, _)) = forwarder.as_ref() {
+                // The copy leaves before the verdict: a source condemned below is
+                // gone from the wire next, and this packet is the evidence.
+                let at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                f.forward(&hep::Observed {
+                    secs: at.as_secs() as u32,
+                    usecs: at.subsec_micros(),
+                    ..d
+                });
+            }
+            // Both addresses go in: a request is judged on its sender, but a
+            // `401` is evidence about whoever is *receiving* it. The engine returns
+            // the subject so the block lands on the right party.
+            let (subject, dec) = engine.observe_packet(d.src, d.dst, d.payload, t);
+            // Perimeter noise condemns the source: its next packets die at XDP,
+            // before the libpcap tap, and vanish from sngrep.
+            // A behavioural Block is enforced only when the operator asked for
+            // it. It goes through the same disposition gate (ignoreip first) and
+            // is written to XDP for block_ttl; the forged 603 is still missing.
+            let reason = enforcement_reason(&dec, args.enforce_behavioural);
+            let reason = reason
+                .as_ref()
+                .map(|(kind, detail)| (*kind, detail.as_ref()));
+            let exempt = reason.and_then(|_| ignoreip.exempt(subject).map(str::to_string));
+            // One-way evidence is a request with no response from the expected
+            // responder. A UDP source can be spoofed, so with
+            // --no-enforce-one-way it is reported but never written to the block
+            // map. Auth-failure is response-based and still enforces.
+            let one_way = reason.is_some_and(|(kind, _)| is_one_way(kind));
+            // A total match, not a chain: the defect this replaces was a
+            // missing arm, and a chain can silently lack one where an
+            // exhaustive match cannot. `SPEC.md` §12 makes silence an alarm.
+            // A registered IP no longer bypasses active perimeter evidence. A
+            // compromised PBX with valid credentials (the target threat) would
+            // otherwise be immune to injection, auth-failure, registration-scan and
+            // auth-volume rules for seven days. The APIBAN integration still honours
+            // known peers, because that feed is third-party reputation, not our own
+            // observation.
+            let enforcing = enforcer.is_some() && !(args.no_enforce_one_way && one_way);
+            match disposition(reason, exempt.as_deref(), false, enforcing) {
+                Disposition::Ignore => {}
+                Disposition::ExemptIgnoreIp { kind, detail, rule } => {
+                    // Judged, reported, not enforced. Staying silent here would hide
+                    // a compromised trusted peer, which is when it matters most.
+                    say!("EXEMPT peer={subject} reason={kind} detail={detail} ignoreip={rule}");
+                }
+                Disposition::ExemptKnownPeer { kind, detail } => {
+                    // A registered peer that authenticated is known-good — never
+                    // banned, whatever a signature or the feed says. The dynamic
+                    // ignoreip.
+                    say!("EXEMPT peer={subject} reason={kind} detail={detail} (registered peer)");
+                }
+                Disposition::WouldBlock { kind, detail } => {
+                    // Observing only. Nothing is blocked and nothing is written to
+                    // the audit log, which has no column to say a block did not
+                    // happen — but the operator is told, which is the whole point of
+                    // running with --no-enforce / --no-enforce-one-way.
+                    let why = if args.no_enforce_one_way && one_way {
+                        "one-way report-only"
+                    } else {
+                        "observe only"
+                    };
+                    say!("WOULD BLOCK peer={subject} reason={kind} detail={detail} ({why})");
+                }
+                Disposition::Block { kind, detail } => {
+                    // The `None` arm is unreachable by construction: `disposition`
+                    // returns `Block` only when an enforcer exists, which its own
+                    // tests pin exhaustively. It alarms rather than being silent,
+                    // because an unreachable branch that says nothing is how this
+                    // defect happened in the first place.
+                    match enforcer.as_mut() {
+                        // Packets queued before the block; they are spent too.
+                        Some(e) if e.already_blocked(subject, args.block_ttl) => {
+                            engine.evidence_spent(subject, args.block_ttl);
                         }
+                        Some(e) => match e.block(subject, args.block_ttl) {
+                            Ok(()) => {
+                                // So the DROPPED lines that follow can say why.
+                                e.note_block(subject, kind, detail);
+                                engine.evidence_spent(subject, args.block_ttl);
+                                say!(
+                                    "BLOCKED peer={subject} reason={kind} detail={detail} ttl={}s",
+                                    args.block_ttl
+                                );
+                                // Durable audit: the operator must be able to
+                                // reconstruct the decision later, without relying
+                                // on the journal.
+                                audit.push(BlockRow {
+                                    ts: t.0,
+                                    ip: subject,
+                                    reason: kind.to_string(),
+                                    detail: detail.to_string(),
+                                });
+                            }
+                            Err(err) => {
+                                eprintln!("ALARM: could not block {subject}: {err}")
+                            }
+                        },
+                        None => eprintln!(
+                            "ALARM: condemned {subject} as Block with no enforcer attached"
+                        ),
                     }
-                    NotUdp::LaterFragment => n_frag += 1,
-                    NotUdp::Other => {}
                 }
             }
-            if let Some(d) = parse_ipv4_udp(&buf[..n]) {
-                let on_port = args.ports.contains(&d.dst_port) || args.ports.contains(&d.src_port);
-                if on_port {
-                    *seen_ports.entry(d.dst_port).or_insert(0) += 1;
-                    if let Some((f, _)) = forwarder.as_ref() {
-                        // The copy leaves before the verdict: a source condemned below is
-                        // gone from the wire next, and this packet is the evidence.
-                        let at = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default();
-                        f.forward(&hep::Observed {
-                            src: d.src,
-                            dst: d.dst,
-                            src_port: d.src_port,
-                            dst_port: d.dst_port,
-                            secs: at.as_secs() as u32,
-                            usecs: at.subsec_micros(),
-                            payload: d.payload,
-                        });
-                    }
-                    // Both addresses go in: a request is judged on its sender, but a
-                    // `401` is evidence about whoever is *receiving* it. The engine returns
-                    // the subject so the block lands on the right party.
-                    let (subject, dec) = engine.observe_packet(d.src, d.dst, d.payload, t);
-                    // Perimeter noise condemns the source: its next packets die at XDP,
-                    // before the libpcap tap, and vanish from sngrep.
-                    // A behavioural Block is enforced only when the operator asked for
-                    // it. It goes through the same disposition gate (ignoreip first) and
-                    // is written to XDP for block_ttl; the forged 603 is still missing.
-                    let reason = enforcement_reason(&dec, args.enforce_behavioural);
-                    let reason = reason
-                        .as_ref()
-                        .map(|(kind, detail)| (*kind, detail.as_ref()));
-                    let exempt = reason.and_then(|_| ignoreip.exempt(subject).map(str::to_string));
-                    // One-way evidence is a request with no response from the expected
-                    // responder. A UDP source can be spoofed, so with
-                    // --no-enforce-one-way it is reported but never written to the block
-                    // map. Auth-failure is response-based and still enforces.
-                    let one_way = reason.is_some_and(|(kind, _)| is_one_way(kind));
-                    // A total match, not a chain: the defect this replaces was a
-                    // missing arm, and a chain can silently lack one where an
-                    // exhaustive match cannot. `SPEC.md` §12 makes silence an alarm.
-                    // A registered IP no longer bypasses active perimeter evidence. A
-                    // compromised PBX with valid credentials (the target threat) would
-                    // otherwise be immune to injection, auth-failure, registration-scan and
-                    // auth-volume rules for seven days. The APIBAN integration still honours
-                    // known peers, because that feed is third-party reputation, not our own
-                    // observation.
-                    let enforcing = enforcer.is_some() && !(args.no_enforce_one_way && one_way);
-                    match disposition(reason, exempt.as_deref(), false, enforcing) {
-                        Disposition::Ignore => {}
-                        Disposition::ExemptIgnoreIp { kind, detail, rule } => {
-                            // Judged, reported, not enforced. Staying silent here would hide
-                            // a compromised trusted peer, which is when it matters most.
-                            say!(
-                                "EXEMPT peer={subject} reason={kind} detail={detail} ignoreip={rule}"
-                            );
+            if args.debug_unparsed && matches!(&dec, Decision::OutOfScope(r) if *r == "not SIP") {
+                // Diagnostic requirement: "could not parse" has to be investigable,
+                // otherwise the counter is noise nobody knows how to read.
+                let n = d.payload.len().min(72);
+                let preview: String = d.payload[..n]
+                    .iter()
+                    .map(|b| {
+                        if b.is_ascii_graphic() || *b == b' ' {
+                            *b as char
+                        } else {
+                            '.'
                         }
-                        Disposition::ExemptKnownPeer { kind, detail } => {
-                            // A registered peer that authenticated is known-good — never
-                            // banned, whatever a signature or the feed says. The dynamic
-                            // ignoreip.
-                            say!(
-                                "EXEMPT peer={subject} reason={kind} detail={detail} (registered peer)"
-                            );
-                        }
-                        Disposition::WouldBlock { kind, detail } => {
-                            // Observing only. Nothing is blocked and nothing is written to
-                            // the audit log, which has no column to say a block did not
-                            // happen — but the operator is told, which is the whole point of
-                            // running with --no-enforce / --no-enforce-one-way.
-                            let why = if args.no_enforce_one_way && one_way {
-                                "one-way report-only"
-                            } else {
-                                "observe only"
-                            };
-                            say!(
-                                "WOULD BLOCK peer={subject} reason={kind} detail={detail} ({why})"
-                            );
-                        }
-                        Disposition::Block { kind, detail } => {
-                            // The `None` arm is unreachable by construction: `disposition`
-                            // returns `Block` only when an enforcer exists, which its own
-                            // tests pin exhaustively. It alarms rather than being silent,
-                            // because an unreachable branch that says nothing is how this
-                            // defect happened in the first place.
-                            match enforcer.as_mut() {
-                                // Packets queued before the block; they are spent too.
-                                Some(e) if e.already_blocked(subject, args.block_ttl) => {
-                                    engine.evidence_spent(subject, args.block_ttl);
-                                }
-                                Some(e) => match e.block(subject, args.block_ttl) {
-                                    Ok(()) => {
-                                        // So the DROPPED lines that follow can say why.
-                                        e.note_block(subject, kind, detail);
-                                        engine.evidence_spent(subject, args.block_ttl);
-                                        say!(
-                                            "BLOCKED peer={subject} reason={kind} detail={detail} ttl={}s",
-                                            args.block_ttl
-                                        );
-                                        // Durable audit: the operator must be able to
-                                        // reconstruct the decision later, without relying
-                                        // on the journal.
-                                        audit.push(BlockRow {
-                                            ts: t.0,
-                                            ip: subject,
-                                            reason: kind.to_string(),
-                                            detail: detail.to_string(),
-                                        });
-                                    }
-                                    Err(err) => {
-                                        eprintln!("ALARM: could not block {subject}: {err}")
-                                    }
-                                },
-                                None => eprintln!(
-                                    "ALARM: condemned {subject} as Block with no enforcer attached"
-                                ),
-                            }
-                        }
-                    }
-                    if args.debug_unparsed
-                        && matches!(&dec, Decision::OutOfScope(r) if *r == "not SIP")
-                    {
-                        // Diagnostic requirement: "could not parse" has to be investigable,
-                        // otherwise the counter is noise nobody knows how to read.
-                        let n = d.payload.len().min(72);
-                        let preview: String = d.payload[..n]
-                            .iter()
-                            .map(|b| {
-                                if b.is_ascii_graphic() || *b == b' ' {
-                                    *b as char
-                                } else {
-                                    '.'
-                                }
-                            })
-                            .collect();
-                        say!(
-                            "NOT-SIP peer={} {}:{}->{} len={} [{preview}]",
-                            d.src,
-                            d.src,
-                            d.src_port,
-                            d.dst_port,
-                            d.payload.len()
-                        );
-                    }
-                    // When enforcement is on, the BLOCKED/EXEMPT/WOULD BLOCK line from
-                    // disposition already carries the reason; do not also print the
-                    // report-only BLOCK line.
-                    if !(args.enforce_behavioural && matches!(&dec, Decision::Block { .. })) {
-                        report(&dec, subject, args.verbose);
-                    }
-                }
+                    })
+                    .collect();
+                say!(
+                    "NOT-SIP peer={} {}:{}->{} len={} [{preview}]",
+                    d.src,
+                    d.src,
+                    d.src_port,
+                    d.dst_port,
+                    d.payload.len()
+                );
+            }
+            // When enforcement is on, the BLOCKED/EXEMPT/WOULD BLOCK line from
+            // disposition already carries the reason; do not also print the
+            // report-only BLOCK line.
+            if !(args.enforce_behavioural && matches!(&dec, Decision::Block { .. })) {
+                report(&dec, subject, args.verbose);
             }
         }
 
@@ -1411,9 +1417,9 @@ fn main() -> ExitCode {
                 say!("    blind spots: ipv6={n_ipv6} tcp={n_tcp} fragments={n_frag}");
                 if !blind_warned {
                     eprintln!(
-                        "WARNING: there is SIP this system does NOT analyse on ports {:?} — \
-                         IPv6={n_ipv6}, TCP={n_tcp}. That traffic passes uninspected \
-                         (SIP over TLS is structural blindness; see the README).",
+                        "WARNING: there is traffic this system does NOT analyse on ports {:?} — \
+                         IPv6={n_ipv6}, TCP that is not plain SIP={n_tcp}. It passes \
+                         uninspected (SIP over TLS is structural blindness; see the README).",
                         args.ports
                     );
                     blind_warned = true;

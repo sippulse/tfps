@@ -122,20 +122,22 @@ everything downstream.
 
 ### Blind spots are counted, not ignored
 
-When `parse_ipv4_udp` returns `None`, `classify_other` (`net.rs:59`) says what the packet
-was, and the binary counts it (`main.rs:477`):
+A TCP segment on a watched port goes through `tcp.rs`, which puts the stream back in order
+and cuts it into messages; each one is then judged like a datagram. When a packet is neither
+UDP nor TCP, `classify_other` (`net.rs`) says what it was. The binary counts what stays
+unread:
 
 | class | how it is recognised | counted as |
 |---|---|---|
 | IPv6 | `pkt[0] >> 4 == 6` | `ipv6` |
-| TCP | IPv4, `pkt[9] == 6` | `tcp` — **only if a port is one of the watched SIP ports** |
+| TCP that is not plain SIP | a segment `tcp.rs` could not read, TLS most often | `tcp` — **only if a port is one of the watched SIP ports** |
 | any fragment | IPv4, MF flag or fragment offset set | `fragments` |
 | anything else | — | not counted |
 
 The TCP restriction exists because counting all TCP would include the administrator's own
 SSH session, and an alarm that fires because of the person reading it is noise. When these
 counters are non-zero the report prints a `blind spots:` line and warns once that there is
-SIP on those ports the system is **not** analysing.
+traffic on those ports the system is **not** analysing.
 
 ---
 
@@ -643,8 +645,8 @@ Every counter exists to answer a question an operator would otherwise have to gu
 | `pairs_dropped` / `peers_dropped` | non-zero means a ceiling was hit — the signature of A-number rotation |
 | `XDP: dropped/seen/expired/in_map/blocked_by_us` | what the kernel side actually did; `blocked_by_us` is counted separately because in shared mode the map total is mostly its owner's work |
 
-The alarms are requirements, not features: no packets on the watched ports; SIP present on
-IPv6 or TCP that is therefore uninspected; and no user-agent signature matching in over
+The alarms are requirements, not features: no packets on the watched ports; traffic on
+IPv6 or TCP that cannot be read and passes uninspected; and no user-agent signature matching in over
 1,000 SIP messages (a rotten list).
 
 ---
@@ -731,7 +733,7 @@ that fails quietly.
 | not detected | why |
 |---|---|
 | **SIP over TLS** | the payload is encrypted; nothing above L4 is readable. Only metadata and IP reputation remain |
-| **SIP over TCP** | L7 reassembly inside XDP is unworkable; the packets are counted as a blind spot, never parsed |
+| **SIP over TCP, deliberately obscured** | the stream is read in userspace by a passive observer; segments the softswitch rejects and TFPS does not can hide a message |
 | **IPv6** | the capture socket takes `ETH_P_IP` only; counted and warned about, never inspected |
 | **IPv4 fragments** | this system does not reassemble; a first fragment carries the UDP header but not the whole SIP message, so it is counted and never judged. The softswitch may still reassemble the real message |
 | **traffic on undeclared ports** | not examined and not counted — declaring the ports is the operator's job |

@@ -38,7 +38,8 @@ These are known limits:
   based only on what a source sent can be raised against somebody else. List trunks and
   important peers in `ignoreip`. `--no-enforce-one-way` reports such verdicts without
   blocking.
-- **SIP over TCP, TLS and IPv6** are not inspected.
+- **SIP over TLS and IPv6** are not inspected. SIP over TCP is, except when a sender hides it
+  on purpose with segments the softswitch rejects.
 
 If a forged packet gets an address in `ignoreip` blocked, or gets any address blocked while
 `--no-enforce-one-way` is on, that is a vulnerability. Please report it.

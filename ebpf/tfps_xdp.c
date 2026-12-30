@@ -265,7 +265,7 @@ int tfps_filter(struct xdp_md *ctx)
     // Ports for UDP and TCP alike. The first two bytes of both headers are the source port
     // and the next two the destination, so one read serves both — but each needs its own
     // length check first. Enforcement covers TCP so a blocked source is dropped on the
-    // TLS/TCP SIP port (e.g. 5061), not only on UDP 5060; the content is never parsed here.
+    // TLS/TCP SIP port (e.g. 5061), not only on UDP 5060; the content is only read in userspace.
     // `l4len` is where the payload starts, for the drop event's preview.
     __u16 sport, dport;
     __u32 l4len;

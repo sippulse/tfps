@@ -1,0 +1,8 @@
+INVITE sip:1@e SIP/2.0
+From: a
+	b
+From: c
+ d
+Authorization: 1
+Authorization: 2
+

@@ -1,0 +1,9 @@
+REGISTER sip:pbx SIP/2.0
+Via: SIP/2.0/UDP 10.0.0.5:5060;branch=z9hG4bK1;rport
+From: "Desk" <sip:200@pbx>;tag=1
+To: <sip:900@pbx>
+Call-ID: a@b
+CSeq: 1 INVITE
+Authorization: Digest a
+Proxy-Authorization: b
+

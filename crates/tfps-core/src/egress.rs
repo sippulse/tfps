@@ -5,8 +5,8 @@
 //! never seen, so the failed-authentication rule cannot fire (issue #12). The capture
 //! therefore also reads outgoing frames, and this filter decides which of them count.
 //!
-//! An outgoing frame is skipped when the same UDP payload was already seen within a short
-//! window:
+//! An outgoing message is skipped when the same UDP payload, or the same message out of a
+//! TCP stream, was already seen within a short window:
 //!
 //! - **as an incoming frame**: the host is forwarding it (a softswitch in a bridged
 //!   container behind DNAT, or a router). The incoming copy was already counted.

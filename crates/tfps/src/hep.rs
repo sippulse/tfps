@@ -60,8 +60,6 @@ pub const CHUNK_AUTH_KEY: u16 = 0x000e;
 pub const CHUNK_PAYLOAD: u16 = 0x000f;
 /// IP protocol family value for IPv4.
 pub const AF_INET: u8 = 2;
-/// IP protocol ID for UDP.
-pub const IPPROTO_UDP: u8 = 17;
 /// Capture protocol type for SIP.
 pub const PROTO_SIP: u8 = 0x01;
 /// The capture agent ID sent unless `--hep-agent-id` chooses one. The specification's own
@@ -160,10 +158,12 @@ pub struct Observed<'a> {
     pub src: Ipv4Addr,
     /// IPv4 destination of the datagram.
     pub dst: Ipv4Addr,
-    /// UDP source port.
+    /// Source port.
     pub src_port: u16,
-    /// UDP destination port.
+    /// Destination port.
     pub dst_port: u16,
+    /// IP protocol the message came over: 17 for UDP, 6 for TCP.
+    pub proto: u8,
     /// Seconds since the epoch when it was observed.
     pub secs: u32,
     /// Microseconds within that second.
@@ -263,7 +263,7 @@ fn encode_with(o: &Observed<'_>, agent_id: u32, auth_chunk: Option<&[u8]>) -> Op
     p.extend_from_slice(&MAGIC);
     p.extend_from_slice(&(total as u16).to_be_bytes());
     chunk(&mut p, CHUNK_IP_FAMILY, &[AF_INET]);
-    chunk(&mut p, CHUNK_IP_PROTO, &[IPPROTO_UDP]);
+    chunk(&mut p, CHUNK_IP_PROTO, &[o.proto]);
     chunk(&mut p, CHUNK_SRC_IPV4, &o.src.octets());
     chunk(&mut p, CHUNK_DST_IPV4, &o.dst.octets());
     chunk(&mut p, CHUNK_SRC_PORT, &o.src_port.to_be_bytes());
@@ -588,6 +588,7 @@ mod tests {
             dst: Ipv4Addr::new(82, 116, 0, 211),
             src_port: 12010,
             dst_port: 5060,
+            proto: 17,
             secs: 1_313_440_459,
             usecs: 120_000,
             payload,

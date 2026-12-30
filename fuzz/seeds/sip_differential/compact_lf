@@ -1,0 +1,7 @@
+INVITE sip:1@e SIP/2.0
+v: x;branch=1
+f: <SIP:1@e>
+t: tel:2
+i: c
+CSeq: 1 INVITE
+

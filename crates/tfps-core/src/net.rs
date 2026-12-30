@@ -1,4 +1,4 @@
-//! IPv4/UDP parsing — the minimum needed to reach the SIP payload.
+//! IPv4 UDP and TCP parsing — the minimum needed to reach the SIP payload.
 //!
 //! Capture delivers raw IP packets (`AF_PACKET`/`SOCK_DGRAM`, or an XDP payload later).
 //! Nothing here builds state or validates checksums: the goal is to find the SIP datagram
@@ -7,9 +7,11 @@
 
 use std::net::Ipv4Addr;
 
-const IPPROTO_UDP: u8 = 17;
+pub const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_UDP: u8 = 17;
 const IPV4_MIN_HEADER: usize = 20;
 const UDP_HEADER: usize = 8;
+const TCP_MIN_HEADER: usize = 20;
 
 /// A UDP datagram located inside an IPv4 packet.
 #[derive(Debug, Clone, Copy)]
@@ -21,70 +23,58 @@ pub struct UdpDatagram<'a> {
     pub payload: &'a [u8],
 }
 
-/// What a packet was, when it is not usable IPv4/UDP.
+/// A TCP segment located inside an IPv4 packet. [`crate::tcp`] turns them into messages.
+#[derive(Debug, Clone, Copy)]
+pub struct TcpSegment<'a> {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub syn: bool,
+    pub payload: &'a [u8],
+}
+
+/// What a packet was, when it is neither usable IPv4/UDP nor IPv4/TCP.
 ///
 /// The distinction matters: this project defines itself by **not failing silently**, and
 /// ignoring an entire traffic family without counting it would be the same failure it
-/// criticises in `fail2ban`. IPv6 and SIP over TCP are real blind spots and must be
-/// visible.
+/// criticises in `fail2ban`. IPv6 is a real blind spot and must be visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotUdp {
+pub enum Unreadable {
     Ipv6,
-    Tcp,
     /// Any IPv4 fragment. A first fragment carries ports but not the whole SIP message;
     /// this system does not reassemble, so it is a counted blind spot, never judged.
     LaterFragment,
     Other,
 }
 
-/// Source and destination ports of a TCP segment over IPv4, if any.
-///
-/// This exists so the blind-spot warning can be **specific**: counting all TCP on the wire
-/// would include SSH and HTTP, and an alarm that fires because of the administrator's own
-/// session is noise, not signal.
-pub fn tcp_ports(pkt: &[u8]) -> Option<(u16, u16)> {
-    if pkt.len() < IPV4_MIN_HEADER || pkt[0] >> 4 != 4 || pkt[9] != 6 {
-        return None;
-    }
-    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
-    if ihl < IPV4_MIN_HEADER || pkt.len() < ihl + 4 {
-        return None;
-    }
-    Some((
-        u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
-        u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
-    ))
-}
-
-/// Classifies non-IPv4/UDP traffic so blind spots can be counted.
-pub fn classify_other(pkt: &[u8]) -> NotUdp {
+/// Classifies traffic that is neither UDP nor TCP so blind spots can be counted.
+pub fn classify_other(pkt: &[u8]) -> Unreadable {
     if pkt.is_empty() {
-        return NotUdp::Other;
+        return Unreadable::Other;
     }
     match pkt[0] >> 4 {
-        6 => NotUdp::Ipv6,
+        6 => Unreadable::Ipv6,
         4 if pkt.len() >= IPV4_MIN_HEADER => {
             let frag = u16::from_be_bytes([pkt[6] & 0x1f, pkt[7]]);
             let more = pkt[6] & 0x20 != 0;
             if frag != 0 || more {
-                NotUdp::LaterFragment
-            } else if pkt[9] == 6 {
-                NotUdp::Tcp
+                Unreadable::LaterFragment
             } else {
-                NotUdp::Other
+                Unreadable::Other
             }
         }
-        _ => NotUdp::Other,
+        _ => Unreadable::Other,
     }
 }
 
-/// Locates a UDP datagram inside an IPv4 packet.
+/// The addresses and the L4 part of an unfragmented IPv4 packet carrying `proto`.
 ///
-/// Returns `None` for anything that is not well-formed IPv4/UDP — including non-first
-/// fragments. **A non-initial fragment has no L4 header**, one of the limitations recorded
-/// in the eBPF research: the observer sees loose fragments and only the first carries
-/// ports.
-pub fn parse_ipv4_udp(pkt: &[u8]) -> Option<UdpDatagram<'_>> {
+/// Returns `None` for anything else — including non-first fragments. **A non-initial
+/// fragment has no L4 header**, one of the limitations recorded in the eBPF research: the
+/// observer sees loose fragments and only the first carries ports.
+fn parse_ipv4(pkt: &[u8], proto: u8) -> Option<(Ipv4Addr, Ipv4Addr, &[u8])> {
     if pkt.len() < IPV4_MIN_HEADER {
         return None;
     }
@@ -96,12 +86,12 @@ pub fn parse_ipv4_udp(pkt: &[u8]) -> Option<UdpDatagram<'_>> {
     if ihl < IPV4_MIN_HEADER || pkt.len() < ihl {
         return None;
     }
-    if pkt[9] != IPPROTO_UDP {
+    if pkt[9] != proto {
         return None;
     }
 
-    // Fragmentation: never judge a fragment as a complete datagram. A zero-offset first
-    // fragment carries the UDP header but not the rest of the SIP message; letting the
+    // Fragmentation: never judge a fragment as a complete packet. A zero-offset first
+    // fragment carries the L4 header but not the rest of the SIP message; letting the
     // parser see it made a partial request look authoritative while the softswitch
     // reassembled something else. Count the blind spot instead.
     let more_fragments = pkt[6] & 0x20 != 0;
@@ -118,7 +108,33 @@ pub fn parse_ipv4_udp(pkt: &[u8]) -> Option<UdpDatagram<'_>> {
     let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
 
-    let udp = pkt.get(ihl..end)?;
+    Some((src, dst, pkt.get(ihl..end)?))
+}
+
+/// Locates a TCP segment inside an IPv4 packet; `None` for anything else.
+pub fn parse_ipv4_tcp(pkt: &[u8]) -> Option<TcpSegment<'_>> {
+    let (src, dst, tcp) = parse_ipv4(pkt, IPPROTO_TCP)?;
+    if tcp.len() < TCP_MIN_HEADER {
+        return None;
+    }
+    let header = usize::from(tcp[12] >> 4) * 4;
+    if header < TCP_MIN_HEADER {
+        return None;
+    }
+    Some(TcpSegment {
+        src,
+        dst,
+        src_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dst_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        syn: tcp[13] & 0x02 != 0,
+        payload: tcp.get(header..)?,
+    })
+}
+
+/// Locates a UDP datagram inside an IPv4 packet; `None` for anything else.
+pub fn parse_ipv4_udp(pkt: &[u8]) -> Option<UdpDatagram<'_>> {
+    let (src, dst, udp) = parse_ipv4(pkt, IPPROTO_UDP)?;
     if udp.len() < UDP_HEADER {
         return None;
     }
@@ -189,7 +205,7 @@ mod tests {
         let mut p = packet(b"INVITE sip:x@pbx SIP/2.0\r\n", IPPROTO_UDP, 0);
         p[6] |= 0x20; // MF
         assert!(parse_ipv4_udp(&p).is_none());
-        assert_eq!(classify_other(&p), NotUdp::LaterFragment);
+        assert_eq!(classify_other(&p), Unreadable::LaterFragment);
     }
 
     #[test]
@@ -206,24 +222,37 @@ mod tests {
     #[test]
     fn classifies_blind_spots_instead_of_ignoring_them() {
         // IPv6: first nibble is 6.
-        assert_eq!(classify_other(&[0x60, 0, 0, 0]), NotUdp::Ipv6);
-        // TCP over IPv4 — the port 5061 case, which operators commonly configure.
-        assert_eq!(classify_other(&packet(b"x", 6, 0)), NotUdp::Tcp);
+        assert_eq!(classify_other(&[0x60, 0, 0, 0]), Unreadable::Ipv6);
         // Non-initial fragment.
         assert_eq!(
             classify_other(&packet(b"xxxx", IPPROTO_UDP, 185)),
-            NotUdp::LaterFragment
+            Unreadable::LaterFragment
         );
     }
 
     #[test]
-    fn reads_tcp_ports_so_the_warning_is_specific() {
-        let mut p = packet(b"", 6, 0);
-        // The builder puts 5060/5060 right after the IP header; for TCP the port offsets
-        // are the same.
-        assert_eq!(tcp_ports(&p), Some((5060, 5060)));
-        p[9] = IPPROTO_UDP;
-        assert_eq!(tcp_ports(&p), None, "UDP is not TCP");
+    fn a_tcp_segment_is_read_past_its_options_and_without_padding() {
+        let mut p = packet(b"", IPPROTO_TCP, 0);
+        p.truncate(IPV4_MIN_HEADER);
+        let mut tcp = vec![0u8; 24]; // four bytes of options
+        tcp[..4].copy_from_slice(&[0x9c, 0x40, 0x13, 0xc4]);
+        tcp[4..8].copy_from_slice(&0xfeed_beefu32.to_be_bytes());
+        tcp[12] = 6 << 4;
+        tcp[13] = 0x19; // ACK, PSH, FIN
+        p.extend_from_slice(&tcp);
+        p.extend_from_slice(b"OPTIONS");
+        let total = p.len() as u16;
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        p.extend_from_slice(&[0; 6]); // frame padding
+        let s = parse_ipv4_tcp(&p).unwrap();
+        assert_eq!((s.src_port, s.dst_port, s.seq), (40_000, 5060, 0xfeed_beef));
+        assert_eq!((s.syn, s.payload), (false, &b"OPTIONS"[..]));
+        assert!(parse_ipv4_udp(&p).is_none(), "TCP is not UDP");
+
+        p[IPV4_MIN_HEADER + 12] = 0xf0; // a header longer than the segment
+        assert!(parse_ipv4_tcp(&p).is_none());
+        p[IPV4_MIN_HEADER + 12] = 0x40; // and one shorter than the minimum
+        assert!(parse_ipv4_tcp(&p).is_none());
     }
 
     #[test]

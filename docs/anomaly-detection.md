@@ -720,8 +720,8 @@ implemented).
   still apply, and the volume arm catches a slow build-up.
 - **Completion depends on seeing the response side.** Where the softswitch rejects probes
   silently, the completion arm has little to work with. `intl_ok`/`intl_fail` near zero is
-  the visible symptom. TLS and SIP-over-TCP detection are out of scope; TCP enforcement still
-  covers condemned addresses.
+  the visible symptom. SIP over TLS is out of scope for detection; enforcement still covers
+  condemned addresses there.
 - **A broad international profile.** A peer already calling 200 countries and hundreds of
   ranges has little novelty left; anomaly saturates by construction.
 - **The first 30 days.** By design and announced: learning only, no behavioural blocking.
@@ -853,7 +853,7 @@ Wireshark. The pcaps contain no real traffic and no credentials.
 
 **TFPS cannot catch every possible type of fraud.** It is one layer that sees SIP on the
 wire. It does not see billing, CRM, provisioning, identity, social engineering, insider
-fraud, or traffic it cannot parse (SIP over TLS, SIP over TCP content, IPv6). A determined
+fraud, or traffic it cannot parse (SIP over TLS, IPv6). A determined
 low-and-slow attacker can mimic a legitimate profile. Behavioural detection is experimental
 and report-only by default (source-level XDP blocking is opt-in); every verdict can be
 wrong.

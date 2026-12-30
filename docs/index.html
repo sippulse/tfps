@@ -152,10 +152,10 @@ tfps_ctl status</code></pre>
         <p class="eyebrow">Honest boundaries</p>
         <h2>Know what it does not inspect.</h2>
         <div class="limit-list">
-          <span>SIP over TLS payloads</span><span>SIP/TCP detection</span><span>IPv6 traffic</span>
+          <span>SIP over TLS payloads</span><span>IPv6 traffic</span>
           <span>SIP-level behavioural reject</span>
         </div>
-        <p>Known-bad sources can still be enforced across configured TCP SIP ports. Behavioural verdicts can add a source-level XDP block with <code>--enforce-behavioural</code>; the forged SIP <code>603</code> remains. No on-wire detector catches every fraud type; TFPS is one layer, use it at your own risk. Full limitations are documented in the project README.</p>
+        <p>SIP is read over UDP and plain TCP. Known-bad sources are still dropped on a configured TLS port. Behavioural verdicts can add a source-level XDP block with <code>--enforce-behavioural</code>; the forged SIP <code>603</code> remains. No on-wire detector catches every fraud type; TFPS is one layer, use it at your own risk. Full limitations are documented in the project README.</p>
       </section>
     </main>
 

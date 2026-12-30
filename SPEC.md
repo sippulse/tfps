@@ -287,7 +287,7 @@ The project **makes no promise to whoever downloads it**. A known limitation is 
 |---|---|
 | **A customer with a broad international profile** | novelty, fan-out and rate **saturate by construction**; no behavioural signal fires. A minority of customers, the majority of the loss. |
 | **SIP over TLS** | cryptographic blindness to the content. Metadata only. Enforcement by IP reputation still works. |
-| **SIP over TCP** | L7 reassembly inside XDP is unworkable; delegate to userspace or do not support it in v1. |
+| **SIP over TCP** | L7 reassembly inside XDP is unworkable, so userspace does it (`tcp.rs`). A passive observer can be misled by segments the softswitch rejects. |
 | **30 days with no behavioural blocking** | by design, announced. |
 | **A PBX already compromised at install time** | two partial defences: the day-31 confirmation and bitmap ageing. |
 | **Chain B** (credentials stolen through provisioning) | the precursor is in HTTP, outside SIP. `[ticket 13]` |

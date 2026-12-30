@@ -3,6 +3,24 @@
 Releases before 0.4.0 are described on the
 [releases page](https://github.com/sippulse/tfps/releases).
 
+## Unreleased
+
+### Before you upgrade
+
+- **SIP over TCP is now judged**, by the same rules as UDP. Put trunks and other trusted
+  peers that use TCP in `ignoreip`, as you did for UDP.
+
+### Added
+
+- **SIP over TCP.** TFPS puts the segments of a connection back in order, reads the messages
+  in them and judges each one. Copies sent over HEP name the protocol. The `tcp=` blind spot
+  now counts only what is not plain SIP, such as TLS. By Norm Brandinger.
+
+### Changed
+
+- The SIP parser is about twice as fast and reads every message as before. By Norm
+  Brandinger.
+
 ## 0.4.0 (2026-12-30)
 
 Better failed-login detection, fewer wrongful blocks and a safer installer. It also fixes
