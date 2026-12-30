@@ -22,6 +22,7 @@ use std::net::Ipv4Addr;
 use std::ops::Range;
 
 use crate::net::TcpSegment;
+use crate::sip::is_start_line;
 
 /// The longest message put together, the most a UDP datagram could carry. Of a longer one
 /// the headers are still judged and the body is skipped.
@@ -185,7 +186,10 @@ impl Flow {
         }
         // Not when it only completes a start line that began in an earlier segment.
         let line = [&self.partial, &payload[..end]].concat();
-        let method = line.split(|b| *b == b' ').next().unwrap_or_default();
+        let method = line
+            .split(|b| matches!(b, b' ' | b'\t'))
+            .next()
+            .unwrap_or_default();
         !(is_start_line(&line) && method.iter().all(u8::is_ascii_uppercase))
     }
 
@@ -244,7 +248,7 @@ impl Frame {
             if rest.is_empty() {
                 return Ok(pos);
             }
-            if !rest[0].is_ascii_graphic() {
+            if !matches!(rest[0], b' ' | b'\t' | b'!'..=b'~') {
                 return Err(NotSip); // TLS, among others: known from its first byte
             }
             let total = match self.total {
@@ -326,15 +330,6 @@ impl Frame {
         self.searched = msg.len();
         Ok(None)
     }
-}
-
-/// The first line of a request or a response, by the parser's own rule.
-fn is_start_line(line: &[u8]) -> bool {
-    line.starts_with(b"SIP/")
-        || line
-            .split(|b| *b == b' ')
-            .nth(2)
-            .is_some_and(|version| version.starts_with(b"SIP/"))
 }
 
 fn begins_message(payload: &[u8]) -> bool {
@@ -750,6 +745,39 @@ mod tests {
         let rest = format!("{}{SCANNER}", "x".repeat(10_000));
         assert_eq!(read(&mut s, seq + 60_000, &rest, 0), [SCANNER]);
         assert_eq!(s.held(), 0);
+    }
+
+    #[test]
+    fn what_is_read_over_udp_is_read_over_tcp() {
+        let tail = "\r\nUser-Agent: friendly-scanner\r\nl: 0\r\n\r\n";
+        for line in [
+            "INVITE sip:200@pbx sip/2.0",
+            "INVITE  sip:200@pbx   SIP/2.0",
+            "INVITE\tsip:200@pbx\tSIP/2.0",
+            "INVITE sip:200@pbx SIP/2.0 ",
+            " INVITE sip:200@pbx SIP/2.0",
+            "INVITE sip:1 union select@pbx SIP/2.0",
+            "sip/2.0  401 Unauthorized",
+        ] {
+            let msg = format!("{line}{tail}");
+            assert!(crate::sip::parse(msg.as_bytes()).is_some(), "{line:?}");
+            let all = format!("{OPTIONS}\r\n{msg}{OPTIONS}");
+            for at in 1..all.len() {
+                let mut s = TcpStreams::default();
+                open(&mut s, 0);
+                let mut got = read(&mut s, 1, &all[..at], 0);
+                got.extend(read(&mut s, 1 + at as u32, &all[at..], 0));
+                assert_eq!(got, [OPTIONS, &msg, OPTIONS], "{line:?}, cut at {at}");
+            }
+            // On a connection older than the process, and behind a length that lies.
+            let mut s = TcpStreams::default();
+            assert_eq!(read(&mut s, 500, &msg, 0), [msg.as_str()], "{line:?}");
+            let bad = "OPTIONS sip:1@x SIP/2.0\r\nl: 4000000000\r\n\r\n";
+            let mut s = TcpStreams::default();
+            open(&mut s, 0);
+            let got = read(&mut s, 1, &format!("{bad}{msg}"), 0);
+            assert_eq!(got, [bad, &msg], "{line:?}");
+        }
     }
 
     #[test]

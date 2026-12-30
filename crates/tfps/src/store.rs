@@ -166,7 +166,14 @@ impl Store {
             // `block_log`'s own columns has to be an ALTER guarded by a presence
             // check, because `CREATE TABLE IF NOT EXISTS` will not add one to a
             // table that survived.
-            for t in ["peer_anomaly", "known_peer", "pair", "peer_country", "meta"] {
+            for t in [
+                "peer_anomaly",
+                "known_peer",
+                "known_account",
+                "pair",
+                "peer_country",
+                "meta",
+            ] {
                 let _ = self.conn.execute(&format!("DROP TABLE IF EXISTS {t}"), []);
             }
         }
@@ -205,6 +212,14 @@ impl Store {
                      ip        TEXT    PRIMARY KEY,
                      last_auth INTEGER NOT NULL
                  );
+                 -- Which accounts registered from which address, as a hash of the account, so
+                 -- an office is not taken for a scanner when it reconnects after a reboot.
+                 CREATE TABLE IF NOT EXISTS known_account (
+                     ip        TEXT    NOT NULL,
+                     account   INTEGER NOT NULL,
+                     last_auth INTEGER NOT NULL,
+                     PRIMARY KEY (ip, account)
+                 ) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS apiban_ip (
                      ip TEXT PRIMARY KEY,
                      ts INTEGER NOT NULL
@@ -346,6 +361,65 @@ impl Store {
             .unwrap_or(0)
     }
 
+    /// Persists accounts that registered, as (ip, account hash, last_auth).
+    pub fn save_known_accounts(
+        &mut self,
+        accounts: impl Iterator<Item = (std::net::Ipv4Addr, u64, u32)>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("transaction: {e}"))?;
+        {
+            let mut ins = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO known_account (ip, account, last_auth)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|e| format!("preparing known_account: {e}"))?;
+            for (ip, account, ts) in accounts {
+                // SQLite integers are signed; the cast keeps every bit.
+                ins.execute(params![ip.to_string(), account as i64, ts])
+                    .map_err(|e| format!("writing known_account: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit: {e}"))
+    }
+
+    /// Loads the accounts that registered since `since`.
+    pub fn known_accounts_since(
+        &self,
+        since: u32,
+    ) -> Result<Vec<(std::net::Ipv4Addr, u64, u32)>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT ip, account, last_auth FROM known_account WHERE last_auth >= ?1")
+            .map_err(|e| format!("reading known_account: {e}"))?;
+        let rows = st
+            .query_map(params![since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, u32>(2)?,
+                ))
+            })
+            .map_err(|e| format!("iterating known_account: {e}"))?;
+        Ok(rows
+            .flatten()
+            .filter_map(|(ip, a, ts)| ip.parse().ok().map(|ip| (ip, a as u64, ts)))
+            .collect())
+    }
+
+    /// Drops accounts that have not registered within the retention window.
+    pub fn known_accounts_prune(&self, older_than: u32) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM known_account WHERE last_auth < ?1",
+                params![older_than],
+            )
+            .unwrap_or(0)
+    }
+
     /// Drops learned sources that have not been heard from within the retention window.
     pub fn peer_anomaly_prune(&self, older_than: u32) -> usize {
         self.conn
@@ -426,6 +500,46 @@ impl Store {
             )
             .map(|_| ())
             .map_err(|e| format!("writing block_log for {ip}: {e}"))
+    }
+
+    /// Records a batch of blocks in one transaction.
+    pub fn log_blocks(&mut self, rows: &[crate::audit::BlockRow]) -> Result<(), String> {
+        let fail = |e: rusqlite::Error| format!("writing {} block_log rows: {e}", rows.len());
+        let tx = self.conn.transaction().map_err(fail)?;
+        {
+            let mut st = tx
+                .prepare_cached(
+                    "INSERT INTO block_log (ts, ip, reason, detail) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(fail)?;
+            for r in rows {
+                st.execute(params![r.ts, r.ip.to_string(), r.reason, r.detail])
+                    .map_err(fail)?;
+            }
+        }
+        tx.commit().map_err(fail)
+    }
+
+    /// Keeps the `max` most recently dropped sources, for the same reason as `cap_log`.
+    pub fn cap_drops(&self, max: u32) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM drop_log WHERE ip IN \
+                 (SELECT ip FROM drop_log ORDER BY last_ts DESC LIMIT -1 OFFSET ?1)",
+                params![max],
+            )
+            .unwrap_or(0)
+    }
+
+    /// Keeps the newest `max` audit rows. Age alone does not bound a table that a flood of
+    /// spoofed sources can write to.
+    pub fn cap_log(&self, max: u32) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM block_log WHERE rowid <= (SELECT MAX(rowid) FROM block_log) - ?1",
+                params![max],
+            )
+            .unwrap_or(0)
     }
 
     /// Deletes old audit rows. Without this the file grows forever — which is what
@@ -1402,6 +1516,26 @@ mod tests {
             "what blocked sources did would not survive a version bump"
         );
         assert_eq!(rows[0].drops, 6);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn known_accounts_round_trip_with_every_bit_and_age_out() {
+        let path = tmp();
+        let _ = std::fs::remove_file(&path);
+        let mut s = Store::open(&path).expect("open");
+        let ip = std::net::Ipv4Addr::new(203, 0, 113, 50);
+        let rows = [(ip, u64::MAX - 1, 100), (ip, 7, 200)];
+        s.save_known_accounts(rows.into_iter()).expect("save");
+        // Registering again moves the time and adds no row.
+        s.save_known_accounts([(ip, 7, 300)].into_iter())
+            .expect("save");
+        let mut back = s.known_accounts_since(0).expect("load");
+        back.sort_by_key(|r| r.2);
+        assert_eq!(back, [(ip, u64::MAX - 1, 100), (ip, 7, 300)]);
+        assert_eq!(s.known_accounts_since(200).expect("load").len(), 1);
+        assert_eq!(s.known_accounts_prune(200), 1);
+        assert_eq!(s.known_accounts_since(0).expect("load").len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -14,7 +14,8 @@
 // Rust with `aya`, which is pure Rust.
 //
 // Build (on the target, with vmlinux.h generated from BTF):
-//   clang -O2 -g -target bpf -c tfps_xdp.c -o tfps_xdp.o
+//   clang -O2 -g -mcpu=v3 -target bpf -c tfps_xdp.c -o tfps_xdp.o
+//   (v3: the atomic that returns the value it replaced, kernel 5.12 or newer)
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -66,7 +67,7 @@ struct {
 #define C_SEEN     1
 #define C_EXPIRED  2
 #define C_REPORTED 3 // drop events handed to userspace
-#define C_LOST     4 // drop events the ring buffer had no room for
+#define C_LOST     4 // drop events there was no room for, in the ring buffer or in drop_windows
 
 // ---- What a condemned source keeps doing ----
 //
@@ -173,15 +174,20 @@ static __always_inline __u64 account_drop(__u32 src, __u64 now, int *report)
 {
     struct drop_window *w = bpf_map_lookup_elem(&drop_windows, &src);
     if (!w) {
-        struct drop_window fresh = { .start_ns = now, .drops = 1, .reported = 1, ._pad = 0 };
-        // If the insert fails the count is lost, not the event: a first sighting is
-        // always reported.
-        bpf_map_update_elem(&drop_windows, &src, &fresh, BPF_ANY);
-        *report = 1;
-        return 1;
+        // NOEXIST: another CPU may have created it meanwhile, and its count must stand.
+        struct drop_window fresh = { .start_ns = now, .drops = 0, .reported = 0, ._pad = 0 };
+        bpf_map_update_elem(&drop_windows, &src, &fresh, BPF_NOEXIST);
+        w = bpf_map_lookup_elem(&drop_windows, &src);
+        if (!w) {
+            // No room to count this source, so no event either: without the count there is
+            // no sampling cap, and one event per packet of a flood is what the cap prevents.
+            bump(C_LOST);
+            *report = 0;
+            return 0;
+        }
     }
-    __sync_fetch_and_add(&w->drops, 1);
-    __u64 drops = w->drops;
+    // The value this increment produced, not a second read another CPU may have moved.
+    __u64 drops = __sync_fetch_and_add(&w->drops, 1) + 1;
     if (now - w->start_ns >= DROP_WINDOW_NS) {
         w->start_ns = now;
         w->reported = 1;

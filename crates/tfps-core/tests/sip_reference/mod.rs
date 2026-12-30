@@ -10,6 +10,8 @@ use std::borrow::Cow;
 
 use tfps_core::sip::{Message, Method, Request, Response};
 
+const MAX_CHALLENGES: usize = 4;
+
 fn method(tok: &str) -> Method {
     match tok {
         "INVITE" => Method::Invite,
@@ -22,129 +24,169 @@ fn method(tok: &str) -> Method {
     }
 }
 
-fn uri_user(value: &str) -> Option<&str> {
-    let v = value.trim_start();
-    let after_name = match v.strip_prefix('"') {
-        Some(rest) => match rest.find('"') {
-            Some(q) => &rest[q + 1..],
-            None => rest,
-        },
-        None => v,
-    };
-    let inner = match (after_name.find('<'), after_name.find('>')) {
-        (Some(a), Some(b)) if b > a => &after_name[a + 1..b],
-        _ => after_name,
-    };
-    let start = find_scheme(inner)?;
-    let rest = &inner[start..];
-    let end = rest.find('@').unwrap_or_else(|| {
-        rest.find(|c: char| c == '>' || c == ';' || c == '?' || c.is_whitespace())
-            .unwrap_or(rest.len())
-    });
-    let user = &rest[..end];
-    if user.is_empty() {
-        None
-    } else {
-        Some(user)
-    }
-}
-
-fn find_scheme(value: &str) -> Option<usize> {
-    for scheme in ["sip:", "sips:", "tel:"] {
-        if let Some(i) = find_ascii_ci(value, scheme) {
-            return Some(i + scheme.len());
-        }
-    }
-    None
-}
-
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
+/// Matches a header name, accepting the compact form from RFC 3261 §20.
 fn header_is(name: &str, long: &str, compact: Option<&str>) -> bool {
     name.eq_ignore_ascii_case(long) || compact.is_some_and(|c| name.eq_ignore_ascii_case(c))
 }
 
 pub fn parse(buf: &[u8]) -> Option<Message<'_>> {
     // Keepalive first: the most frequent case and the cheapest to recognise.
-    if buf.len() <= 4 && !buf.is_empty() && buf.iter().all(|b| matches!(b, b'\r' | b'\n')) {
-        return Some(Message::Keepalive);
+    let msg = skip_leading_crlf(buf);
+    if msg.is_empty() {
+        return (!buf.is_empty()).then_some(Message::Keepalive);
     }
-    let text = core::str::from_utf8(buf).ok()?;
-    if text.starts_with("SIP/") {
-        return parse_response(text).map(Message::Response);
+    if msg.len() >= 4 && msg[..4].eq_ignore_ascii_case(b"SIP/") {
+        return parse_response(msg).map(Message::Response);
     }
-    parse_request(buf).map(|r| Message::Request(Box::new(r)))
+    parse_request(msg).map(|r| Message::Request(Box::new(r)))
 }
 
-fn parse_response(text: &str) -> Option<Response<'_>> {
-    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
-    let status_line = lines.next()?;
-    let mut parts = status_line.split(' ');
-    let _version = parts.next()?;
-    let status: u16 = parts.next()?.parse().ok()?;
+/// RFC 3261 §7.5: a receiver ignores any CRLF before the start line.
+fn skip_leading_crlf(buf: &[u8]) -> &[u8] {
+    let n = buf
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
+    &buf[n..]
+}
 
-    let (mut call_id, mut via, mut cseq) = (None, None, None);
+/// Lines ended by LF, with or without a CR before it.
+fn lines(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    buf.split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
+/// A header's bytes as text. Bytes that are not UTF-8 are read as Latin-1: every byte keeps
+/// a distinct character, so two different values never collapse into one, and a stray byte
+/// never makes the message unreadable.
+fn text(raw: &[u8]) -> Cow<'_, str> {
+    match core::str::from_utf8(raw) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(raw.iter().map(|b| *b as char).collect()),
+    }
+}
+
+/// Splits a header line at its colon. `None` when it has none or the name is not text.
+fn header(line: &[u8]) -> Option<(&str, Cow<'_, str>)> {
+    let colon = line.iter().position(|b| *b == b':')?;
+    let name = core::str::from_utf8(line[..colon].trim_ascii()).ok()?;
+    Some((name, text(line[colon + 1..].trim_ascii())))
+}
+
+fn is_folded(line: &[u8]) -> bool {
+    matches!(line.first(), Some(b' ' | b'\t'))
+}
+
+fn parse_response(buf: &[u8]) -> Option<Response<'_>> {
+    let mut lines = lines(buf);
+    let mut parts = lines
+        .next()?
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .filter(|p| !p.is_empty());
+    let _version = parts.next()?;
+    let status: u16 = core::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+
+    #[derive(Clone, Copy)]
+    enum Last {
+        Via,
+        CallId,
+        CSeq,
+        Challenge,
+    }
+    let mut last: Option<Last> = None;
+    let mut res = Response {
+        status,
+        call_id: None,
+        via: None,
+        cseq: None,
+        challenges: Vec::new(),
+    };
     for line in lines {
         if line.is_empty() {
             break;
         }
-        // Responses are not used to judge a caller, but they gate auth/completion state.
-        // A folded or duplicated transaction header is ambiguous; ignore the whole response
-        // rather than let a forged copy move state. Multiple Via is legal; keep the topmost.
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return None;
+        // A responder copies the request's transaction headers verbatim, folds included, so
+        // a folded response is unfolded exactly as the request was. Discarding it let a
+        // sender hide its own rejections by folding a header.
+        if is_folded(line) {
+            let part = text(line.trim_ascii());
+            match last {
+                Some(Last::Via) => append(&mut res.via, &part),
+                Some(Last::CallId) => append(&mut res.call_id, &part),
+                Some(Last::CSeq) => append(&mut res.cseq, &part),
+                Some(Last::Challenge) => {
+                    if let Some(c) = res.challenges.last_mut() {
+                        *c = Cow::Owned(format!("{c} {part}"));
+                    }
+                }
+                None => {}
+            }
+            continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
+        last = None;
+        let Some((name, value)) = header(line) else {
             continue;
         };
-        let (name, value) = (name.trim(), value.trim());
-        if via.is_none() && header_is(name, "Via", Some("v")) {
-            via = Some(value);
+        // Multiple Via is legal; keep the topmost. A duplicated Call-ID or CSeq is
+        // ambiguous: ignore the response rather than let a forged copy move state.
+        if header_is(name, "Via", Some("v")) {
+            if res.via.is_none() {
+                res.via = Some(value);
+                last = Some(Last::Via);
+            }
         } else if header_is(name, "Call-ID", Some("i")) {
-            if call_id.is_some() {
+            if res.call_id.is_some() {
                 return None;
             }
-            call_id = Some(value);
+            res.call_id = Some(value);
+            last = Some(Last::CallId);
         } else if header_is(name, "CSeq", None) {
-            if cseq.is_some() {
+            if res.cseq.is_some() {
                 return None;
             }
-            cseq = Some(value);
+            res.cseq = Some(value);
+            last = Some(Last::CSeq);
+        } else if (header_is(name, "WWW-Authenticate", None)
+            || header_is(name, "Proxy-Authenticate", None))
+            && res.challenges.len() < MAX_CHALLENGES
+        {
+            res.challenges.push(value);
+            last = Some(Last::Challenge);
         }
     }
-    Some(Response {
-        status,
-        call_id,
-        via,
-        cseq,
-    })
+    Some(res)
 }
 
+/// Parses a SIP request.
+///
+/// Returns `None` when the buffer does not start with a plausible request line. **That is
+/// not a system error and never a reason to block** — `SPEC.md` §4: whatever cannot be
+/// interpreted falls out of scope and passes.
+///
+/// Only the headers are read. The body may hold any bytes at all.
 pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
-    // SIP headers are ASCII in practice. A non-UTF-8 payload is junk or is not SIP; the
-    // handling is the same either way: not this system's business.
-    let text = core::str::from_utf8(buf).ok()?;
+    let mut lines = lines(skip_leading_crlf(buf));
+    let request_line = lines.next()?.trim_ascii();
 
-    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
-    let request_line = lines.next()?;
-
-    let mut parts = request_line.split(' ');
-    let method = method(parts.next()?);
-    let request_uri = parts.next()?;
-    let version = parts.next()?;
-    if !version.starts_with("SIP/") {
+    // First token, last token, and whatever sits between them is the Request-URI. An attack
+    // URI may itself contain spaces (`sip:1 union select@pbx`), and splitting on every space
+    // would read its second word as the version and let the message through unjudged.
+    let ws = |b: &u8| matches!(b, b' ' | b'\t');
+    let first = request_line.iter().position(ws)?;
+    let last_ws = request_line.iter().rposition(ws)?;
+    let version = &request_line[last_ws + 1..];
+    if version.len() < 4 || !version[..4].eq_ignore_ascii_case(b"SIP/") {
+        return None;
+    }
+    let method = method(core::str::from_utf8(&request_line[..first]).ok()?);
+    let uri = request_line.get(first..last_ws)?.trim_ascii();
+    if uri.is_empty() {
         return None;
     }
 
     let mut req = Request {
         method,
-        request_uri,
-        request_user: uri_user(request_uri),
+        request_uri: text(uri),
         via: None,
         from: None,
         to: None,
@@ -153,6 +195,7 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         user_agent: None,
         p_asserted_identity: None,
         authorization: None,
+        second_authorization: None,
         folded: false,
         duplicate: None,
     };
@@ -167,6 +210,7 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         UserAgent,
         PAsserted,
         Authorization,
+        SecondAuthorization,
     }
 
     let mut last: Option<Last> = None;
@@ -176,9 +220,9 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
         if line.is_empty() {
             break; // end of headers; the body (SDP) is irrelevant
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if is_folded(line) {
             req.folded = true;
-            let part = line.trim();
+            let part = &text(line.trim_ascii());
             match last {
                 Some(Last::Via) => append(&mut req.via, part),
                 Some(Last::From) => append(&mut req.from, part),
@@ -188,22 +232,21 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
                 Some(Last::UserAgent) => append(&mut req.user_agent, part),
                 Some(Last::PAsserted) => append(&mut req.p_asserted_identity, part),
                 Some(Last::Authorization) => append(&mut req.authorization, part),
+                Some(Last::SecondAuthorization) => append(&mut req.second_authorization, part),
                 None => {}
             }
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
+        let Some((name, value)) = header(line) else {
             last = None;
             continue;
         };
-        let name = name.trim();
-        let value = value.trim();
 
         // Only the topmost Via matters: it is what the response reuses. A second Via is
         // legal (proxies append them), so it is ignored rather than called ambiguous.
         if header_is(name, "Via", Some("v")) {
             if req.via.is_none() {
-                req.via = Some(Cow::Borrowed(value));
+                req.via = Some(value);
                 last = Some(Last::Via);
             } else {
                 last = None; // a continuation of the ignored Via is not the topmost one
@@ -235,13 +278,13 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
                 Last::CSeq => &mut req.cseq,
                 Last::UserAgent => &mut req.user_agent,
                 Last::PAsserted => &mut req.p_asserted_identity,
-                Last::Via | Last::Authorization => unreachable!(),
+                Last::Via | Last::Authorization | Last::SecondAuthorization => unreachable!(),
             };
             if slot.is_some() {
                 req.duplicate.get_or_insert(label);
                 last = None;
             } else {
-                *slot = Some(Cow::Borrowed(value));
+                *slot = Some(value);
                 last = Some(kind);
             }
             continue;
@@ -258,13 +301,18 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
                     req.duplicate.get_or_insert(label);
                     last = None;
                 }
+                // Authorization and Proxy-Authorization are different credentials and may
+                // legitimately coexist, so the second is kept beside the first.
+                Some(_) if req.second_authorization.is_none() => {
+                    req.second_authorization = Some(value);
+                    last = Some(Last::SecondAuthorization);
+                }
                 Some(_) => {
-                    // Authorization and Proxy-Authorization are different credentials and
-                    // may legitimately coexist; the first is enough for presence.
+                    req.duplicate.get_or_insert(label);
                     last = None;
                 }
                 None if req.authorization.is_none() => {
-                    req.authorization = Some(Cow::Borrowed(value));
+                    req.authorization = Some(value);
                     auth_name = Some(label);
                     last = Some(Last::Authorization);
                 }
@@ -281,6 +329,7 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
     Some(req)
 }
 
+/// Joins one folded continuation (RFC 3261 §7.3.1) into the previous header value.
 fn append<'a>(field: &mut Option<Cow<'a, str>>, part: &str) {
     if let Some(v) = field {
         let mut joined = String::with_capacity(v.len() + 1 + part.len());

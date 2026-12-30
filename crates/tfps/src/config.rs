@@ -123,6 +123,8 @@ pub struct Config {
     #[serde(default)]
     pub reapply_manual_bans: bool,
     pub xdp_obj: Option<PathBuf>,
+    /// A pinned map another XDP program enforces, to write blocks into instead of
+    /// loading our own program. Never assumed: unset means our own.
     pub drop_map: Option<PathBuf>,
 }
 
@@ -138,11 +140,15 @@ pub enum Loaded {
     Broken(String),
 }
 
+/// Can anyone but the owner read or write this file? It may hold the APIBAN key.
+pub fn is_exposed(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
 pub fn load(path: &Path) -> Loaded {
-    if !path.exists() {
-        return Loaded::Absent;
-    }
     match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::Absent,
         Err(e) => Loaded::Broken(format!("reading {}: {e}", path.display())),
         Ok(txt) => match serde_json::from_str::<Config>(&txt) {
             Ok(c) => Loaded::File(Box::new(c), path.to_path_buf()),

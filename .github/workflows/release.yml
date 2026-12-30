@@ -8,33 +8,44 @@
 #     ebpf/tfps_xdp.c                      compiled on the target against its own BTF
 #     packaging/tfps.service  config.example.json  install.sh
 #
-# Cut a release with:   git tag v0.3.1 && git push origin v0.3.1
+# Cut a release with:   git tag v0.4.0 && git push origin v0.4.0
 name: release
 
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# Nothing by default. The job that runs project code (build scripts, dependencies, tests) can
+# only read; the one that can write to the release runs none of it.
+permissions: {}
+
+env:
+  RUST_VERSION: "1.99.0"
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned by commit: a tag can be moved, a commit cannot.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: musl toolchain
+      - name: toolchain
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
-          rustup target add x86_64-unknown-linux-musl
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
 
       - name: gate
         run: |
           cargo fmt --all --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
       - name: build
         run: cargo build --locked --release --target x86_64-unknown-linux-musl
@@ -52,11 +63,37 @@ jobs:
           sha256sum "$out.tar.gz" > "$out.tar.gz.sha256"
           ls -l "$out.tar.gz" && cat "$out.tar.gz.sha256"
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: tfps-x86_64-linux-musl.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+
+      # Signed proof of which workflow and commit built the tarball. Check it with:
+      #   gh attestation verify tfps-x86_64-linux-musl.tar.gz --repo sippulse/tfps
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: tfps-x86_64-linux-musl.tar.gz
+
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
             --title "TFPS $GITHUB_REF_NAME" \
             --generate-notes \
             tfps-x86_64-linux-musl.tar.gz \

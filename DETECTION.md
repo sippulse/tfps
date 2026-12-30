@@ -122,20 +122,22 @@ everything downstream.
 
 ### Blind spots are counted, not ignored
 
-When `parse_ipv4_udp` returns `None`, `classify_other` (`net.rs:59`) says what the packet
-was, and the binary counts it (`main.rs:477`):
+A TCP segment on a watched port goes through `tcp.rs`, which puts the stream back in order
+and cuts it into messages; each one is then judged like a datagram. When a packet is neither
+UDP nor TCP, `classify_other` (`net.rs`) says what it was. The binary counts what stays
+unread:
 
 | class | how it is recognised | counted as |
 |---|---|---|
 | IPv6 | `pkt[0] >> 4 == 6` | `ipv6` |
-| TCP | IPv4, `pkt[9] == 6` | `tcp` — **only if a port is one of the watched SIP ports** |
+| TCP that is not plain SIP | a segment `tcp.rs` could not read, TLS most often | `tcp` — **only if a port is one of the watched SIP ports** |
 | any fragment | IPv4, MF flag or fragment offset set | `fragments` |
 | anything else | — | not counted |
 
 The TCP restriction exists because counting all TCP would include the administrator's own
 SSH session, and an alarm that fires because of the person reading it is noise. When these
 counters are non-zero the report prints a `blind spots:` line and warns once that there is
-SIP on those ports the system is **not** analysing.
+traffic on those ports the system is **not** analysing.
 
 ---
 
@@ -259,9 +261,15 @@ constantly: `Via` carries `;branch=`, `User-Agent` strings contain hyphens, SDP 
 almost everything. Restricting to URIs is what keeps the false-positive rate at zero on
 real traffic.
 
+Not every pattern applies everywhere. `--`, `union` and `select` count only in the user part,
+because hosts carry them innocently (`xn--…`, `creditunion.example`), and the two words only
+as SQL: whole, next to a space, quote, `+`, `/`, `*` or parenthesis.
+
 `;` gets a special case: it is a legal SIP URI parameter separator (`;tag=`,
 `;transport=tcp`), so it counts **only inside the user part** — before the `@`. A
 Request-URI of `sip:a;drop@pbx.com` fires; `sip:200@pbx.com;transport=tcp` does not.
+The telephone parameters of RFC 3966, 4694 and 4904 (`;npdi`, `;rn=`, `;phone-context=`…)
+are allowed there.
 
 This is a *higher*-confidence signal than the user-agent list: a scanner can trivially
 forge a normal UA, but a real dialled destination does not carry a single quote or `--`.
@@ -305,6 +313,21 @@ which no response can still be matched). The entry is **claimed on the first mat
 response from the request's destination**, so a retransmitted `401` counts once and a
 forged response from another address is ignored.
 
+A `403` to a credentialed `REGISTER` is ambiguous. Asterisk's `chan_sip` refuses a wrong
+password that way, but `403` is also how servers enforce a device limit, a suspended account
+or an ACL. So it counts towards the total of 20 and never towards the 5 of one account: a
+phone refused every minute is not blocked, and a guesser is caught at the 20th try. Several
+refused phones behind one address can still reach the total; `ignoreip` is for them.
+
+#### Who really sent it
+
+A `401` proves that the softswitch answered, not who asked: over UDP the source may be
+spoofed. What a spoofer never has is the nonce in the challenge, because the challenge goes
+to the real owner of the address. So each peer's last 8 nonces are remembered, and a
+rejection counts as **proven** when its credential echoed one of them. Five proven ones are
+`auth-failed`. Five of any kind are `auth-unproven`, which is one-way evidence:
+`--no-enforce-one-way` reports it and does not block.
+
 #### The subject of the decision
 
 A request is judged on whoever **sent** it. A `401` is evidence about whoever is
@@ -314,6 +337,7 @@ block lands on the party being challenged — never on the softswitch for having
 | constant | value | basis |
 |---|---|---|
 | `AUTH_FAILURES_TO_BLOCK` | 5 | the `maxretry` default of the `fail2ban` Asterisk jail |
+| `AUTH_FAILURES_TOTAL_TO_BLOCK` | 20 | the same, whichever accounts they name; rotating accounts used to avoid the first |
 | `AUTH_FAILURE_WINDOW_SECS` | 600 | its `findtime` default — a decade of field use behind both |
 
 An accepted credential **clears that AOR's count**: someone who fixes a mistyped password is
@@ -322,8 +346,13 @@ different extension. The failure ring is per AOR for exactly that reason.
 
 The rule counts failures rather than volume. A NAT whose phones succeed is not flagged; a
 NAT with no captured responses can still look like an enumerator, so put it in `ignoreip`.
+An account that registered from an address in the last 24 hours is not a probe when that
+address asks for it again. Without that, an office of ten phones was blocked whenever the
+server went down. Every other extension still counts, from any address.
+
 The registration-scan floor is 10 distinct AORs in 10 minutes; the auth-volume backstop is
-50 authenticated attempts in 60 seconds.
+50 authenticated attempts in 60 seconds. An exact retransmission is the same attempt: a phone
+repeats its REGISTER some eleven times when the server is silent.
 
 #### The backstop, and why it must exist
 
@@ -514,7 +543,9 @@ minutes.
 | ceiling | value | behaviour on reaching it |
 |---|---|---|
 | pairs per peer | 50,000 | prune pairs unseen for over an hour; if still full, refuse the new pair and count `pairs_dropped` |
-| distinct peers | 10,000 | refuse the new peer and count `peers_dropped` |
+| distinct peers | 10,000 | evict the 156 least valuable and count `peers_dropped`: one-packet sources first, peers that echoed a nonce within the hour last, declared peers never |
+| feed addresses in force | 32,768 | ignore the rest and raise an alarm |
+| block log | 600 rows a minute, 500,000 in all | count what is left out; delete the oldest |
 
 The prune is the right shape for the attack: pairs seen once and never again — the exact
 signature of A-number rotation — fall out on their own, while legitimate pairs that come
@@ -537,7 +568,7 @@ Three decisions condemn the source (`main.rs:500`):
 | `Scanner` | `scanner` | the scanner id that matched |
 | `Injection` | `injection` | the pattern that matched |
 | `Malformed` | `ambiguous-header` | the duplicate singleton header |
-| `AuthFailure` | `auth-failed` | `rejected` |
+| `AuthFailure` | `auth-failed`, or `auth-unproven` when the source may be spoofed | `rejected` |
 | `RegScan` | `reg-scan` | `no-success` |
 | `AuthAbuse` | `auth-volume` | `no-answer` |
 
@@ -552,8 +583,8 @@ packet, and userspace does not yet forge one, so the source is simply dropped.
 
 ### The map, and two endianness conventions
 
-`crates/tfps/src/xdp.rs:186`. TFPS prefers a drop map already pinned by another product
-(`/sys/fs/bpf/sipvault/drop_ips`) and only loads its own program when there is none —
+`crates/tfps/src/xdp.rs:186`. TFPS loads its own program, unless `drop_map` names a map
+that another program already enforces, in which case it writes the blocks there —
 because **one interface holds one XDP program**, and detaching whatever is already there
 would break someone's protection in production.
 
@@ -614,8 +645,8 @@ Every counter exists to answer a question an operator would otherwise have to gu
 | `pairs_dropped` / `peers_dropped` | non-zero means a ceiling was hit — the signature of A-number rotation |
 | `XDP: dropped/seen/expired/in_map/blocked_by_us` | what the kernel side actually did; `blocked_by_us` is counted separately because in shared mode the map total is mostly its owner's work |
 
-The alarms are requirements, not features: no packets on the watched ports; SIP present on
-IPv6 or TCP that is therefore uninspected; and no user-agent signature matching in over
+The alarms are requirements, not features: no packets on the watched ports; traffic on
+IPv6 or TCP that cannot be read and passes uninspected; and no user-agent signature matching in over
 1,000 SIP messages (a rotten list).
 
 ---
@@ -702,7 +733,7 @@ that fails quietly.
 | not detected | why |
 |---|---|
 | **SIP over TLS** | the payload is encrypted; nothing above L4 is readable. Only metadata and IP reputation remain |
-| **SIP over TCP** | L7 reassembly inside XDP is unworkable; the packets are counted as a blind spot, never parsed |
+| **SIP over TCP, deliberately obscured** | the stream is read in userspace by a passive observer; segments the softswitch rejects and TFPS does not can hide a message |
 | **IPv6** | the capture socket takes `ETH_P_IP` only; counted and warned about, never inspected |
 | **IPv4 fragments** | this system does not reassemble; a first fragment carries the UDP header but not the whole SIP message, so it is counted and never judged. The softswitch may still reassemble the real message |
 | **traffic on undeclared ports** | not examined and not counted — declaring the ports is the operator's job |

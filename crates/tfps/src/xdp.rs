@@ -28,17 +28,6 @@ use crate::drops::{
 /// Where the BPF object is looked for when `--xdp-obj` is not given.
 pub const DEFAULT_OBJ: &str = "/usr/local/lib/tfps/tfps_xdp.o";
 
-/// A drop map already pinned by another product, checked before attaching our own program.
-///
-/// Only **one** XDP program fits per interface, and detaching whatever is already there
-/// would break protection in production.
-///
-/// Writing into the existing map is the right call for three reasons: there is no hook
-/// conflict, no duplicated enforcement plane — the "half-built machinery" sin that killed
-/// the 2023 TFPS — and the drop still happens at XDP, before the libpcap tap, which is what
-/// keeps sngrep clean.
-pub const SIPVAULT_DROP_MAP: &str = "/sys/fs/bpf/sipvault/drop_ips";
-
 /// Index of `dropped` in the counter array, mirroring `ebpf/tfps_xdp.c`.
 pub const C_DROPPED: u32 = 0;
 /// Index of `seen`: packets on a watched port, blocked or not.
@@ -120,8 +109,12 @@ impl Counters {
 }
 
 impl Enforcer {
-    /// Obtains enforcement: uses an already-pinned drop map if there is one, and only
-    /// attaches our own program when there is not.
+    /// Obtains enforcement: attaches our own program, unless the operator named a drop map
+    /// another program already enforces (`drop_map`), in which case blocks go there.
+    ///
+    /// Only one XDP program fits per interface, so writing into the existing map is how
+    /// TFPS shares a host with one. It is never guessed from a path being there: a pin
+    /// left behind by a program that is gone would take the blocks and enforce nothing.
     ///
     /// Failure here is **never silent**: the caller must say so loudly and carry on in
     /// observe-only mode. An anti-fraud system that appears to protect without protecting
@@ -130,20 +123,20 @@ impl Enforcer {
     /// `verbose` makes every reported drop an announcement rather than one per source
     /// per minute; it is the daemon's `-v`.
     pub fn attach(
-        shared_map: &Path,
+        shared_map: Option<&Path>,
         obj: &Path,
         iface: &str,
         ports: &[u16],
         verbose: bool,
     ) -> Result<Self, String> {
-        if shared_map.exists() {
+        if let Some(shared_map) = shared_map {
             match Self::use_shared(shared_map) {
                 Ok(e) => return Ok(e),
                 Err(err) => {
                     // Not fatal — it falls back to our own program — but it must be said:
                     // silence here would hide that enforcement changed hands.
                     eprintln!(
-                        "warning: shared map {} exists but could not be used: {err}",
+                        "warning: drop_map {} could not be used, loading our own program instead: {err}",
                         shared_map.display()
                     );
                 }
@@ -183,7 +176,7 @@ impl Enforcer {
         if !obj.exists() {
             return Err(format!(
                 "BPF object not found at {}. Build it with: \
-                 clang -O2 -g -target bpf -c ebpf/tfps_xdp.c -o {}",
+                 clang -O2 -g -mcpu=v3 -target bpf -c ebpf/tfps_xdp.c -o {}",
                 obj.display(),
                 obj.display()
             ));
@@ -270,10 +263,16 @@ impl Enforcer {
             return Err("monotonic clock unavailable; refusing a block with a broken TTL".into());
         }
         let until = if ttl_secs == 0 {
-            0u64
+            u64::MAX
         } else {
             now.saturating_add(ttl_secs.saturating_mul(1_000_000_000))
         };
+        // Never shorten a block already in force: an hour for a verdict must not replace the
+        // seven days of the feed, nor a manual ban with no expiry.
+        if self.expiry(ip).is_some_and(|e| e == 0 || e >= until) {
+            return Ok(());
+        }
+        let until = if ttl_secs == 0 { 0 } else { until };
         let result = match &mut self.backend {
             Backend::Shared { map } => {
                 // The pinned map's convention: IP as a **big-endian** number. Determined
@@ -297,6 +296,32 @@ impl Enforcer {
         result
     }
 
+    /// When the block on `ip` expires, as the map holds it. `Some(0)` is never.
+    fn expiry(&self, ip: Ipv4Addr) -> Option<u64> {
+        match &self.backend {
+            Backend::Shared { map } => map.get(&u32::from_be_bytes(ip.octets()), 0).ok(),
+            Backend::Own { bpf } => {
+                let map = BpfHashMap::<_, u32, u64>::try_from(bpf.map("blocked")?).ok()?;
+                map.get(&u32::from_ne_bytes(ip.octets()), 0).ok()
+            }
+        }
+    }
+
+    /// Is `ip` already blocked for about `ttl_secs` or longer?
+    ///
+    /// Packets queued before a block took effect are judged after it. They say nothing new,
+    /// and acting on each would write one audit row per packet of a flood.
+    pub fn already_blocked(&self, ip: Ipv4Addr, ttl_secs: u64) -> bool {
+        const SLACK_SECS: u64 = 5;
+        let wanted = monotonic_ns().saturating_add(
+            ttl_secs
+                .saturating_sub(SLACK_SECS)
+                .saturating_mul(1_000_000_000),
+        );
+        self.expiry(ip)
+            .is_some_and(|e| e == 0 || (ttl_secs != 0 && e >= wanted))
+    }
+
     /// Shared mode uses another product's program, whose counters have their own
     /// semantics. Returning zeros there would be a false report.
     pub fn has_own_counters(&self) -> bool {
@@ -316,7 +341,7 @@ impl Enforcer {
         Counters::read(&arr)
     }
 
-    /// How many sources are condemned right now.
+    /// How many sources are condemned right now. The own map holds at most `MAX_BLOCKED`.
     pub fn blocked_count(&self) -> usize {
         match &self.backend {
             Backend::Shared { map } => map.keys().count(),
@@ -488,9 +513,10 @@ impl DropSensor {
     /// quietly fails leaves the report at the sample's count, which is the defect
     /// this method exists to remove.
     fn sync(&self) {
-        let now = monotonic_ns();
         let mut ledger = lock_ledger(&self.ledger);
         for entry in self.windows.iter() {
+            // Read after the entry, so an event with a later timestamp has a later count.
+            let now = monotonic_ns();
             match entry {
                 Ok((key, value)) => match parse_window_drops(&value) {
                     // The key is the raw `ip->saddr`, the same encoding as `blocked`.
@@ -542,17 +568,18 @@ impl DropSensor {
     }
 }
 
+/// Capacity of the `blocked` map, as `ebpf/tfps_xdp.c` declares it.
+pub const MAX_BLOCKED: usize = 65_536;
+
 /// `CLOCK_MONOTONIC` nanoseconds, to match `bpf_ktime_get_ns()` in the kernel.
 ///
-/// Read from `/proc/uptime` to avoid needing `unsafe` or `libc` directly — 10 ms precision
-/// is irrelevant for TTLs measured in minutes.
+/// Not `/proc/uptime`: that one keeps counting while the host is suspended and the kernel
+/// clock does not, so every block outlived its TTL by the time spent suspended.
 pub fn monotonic_ns() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().map(str::to_string))
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|secs| (secs * 1_000_000_000.0) as u64)
-        .unwrap_or(0)
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(t.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 /// The live block map, opened from **outside** the running daemon — what `tfps_ctl`
@@ -574,8 +601,8 @@ pub struct Blocklist {
 }
 
 impl Blocklist {
-    /// Opens the map the daemon is actually using: an explicit path, else a third party's
-    /// pin, else our own by name — the same order of preference the daemon itself applies.
+    /// Opens the map the daemon is actually using: the path given (`--map`, or `drop_map`
+    /// from the configuration), else our own by name.
     pub fn open(explicit: Option<&Path>) -> Result<Self, String> {
         if let Some(p) = explicit {
             let map = Self::open_pin(p)?;
@@ -584,16 +611,6 @@ impl Blocklist {
                 big_endian: p != Path::new(""),
                 source: format!("pinned map {}", p.display()),
             });
-        }
-        let shared = Path::new(SIPVAULT_DROP_MAP);
-        if shared.exists() {
-            if let Ok(map) = Self::open_pin(shared) {
-                return Ok(Self {
-                    map,
-                    big_endian: true,
-                    source: format!("shared map {}", shared.display()),
-                });
-            }
         }
         let (id, map) = Self::open_by_name("blocked")?;
         Ok(Self {
@@ -763,10 +780,9 @@ mod tests {
 
     #[test]
     fn monotonic_is_readable_and_nonzero() {
-        // If `/proc/uptime` is missing, the TTL becomes a small absolute value and
-        // everything would expire at once — worth asserting the read works here.
         let a = monotonic_ns();
-        assert!(a > 0, "could not read /proc/uptime");
+        assert!(a > 0);
+        assert!(monotonic_ns() >= a);
     }
 
     #[test]

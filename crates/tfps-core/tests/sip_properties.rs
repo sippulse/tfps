@@ -53,6 +53,7 @@ fn fragment() -> impl Strategy<Value = Vec<u8>> {
         "SIPS:",
         "tel:",
         "SIP/2.0",
+        "sip/2.0",
         "SIP/2.0 401 Unauthorized\r\n",
         "SIP/2.0 99999 x\r\n",
         "INVITE sip:1@e.com SIP/2.0\r\n",
@@ -69,6 +70,7 @@ fn fragment() -> impl Strategy<Value = Vec<u8>> {
         "P-Asserted-Identity",
         "Authorization",
         "Proxy-Authorization",
+        "WWW-Authenticate",
         "Contact",
         "tag=1",
         "branch=z9hG4bK1",
@@ -107,6 +109,8 @@ fn line() -> impl Strategy<Value = Vec<u8>> {
         "Authorization",
         "Proxy-Authorization",
         "AUTHORIZATION",
+        "WWW-Authenticate",
+        "Proxy-Authenticate",
         "Contact",
         "x",
         "",
@@ -179,6 +183,19 @@ fn field<'r>(r: &'r tfps_core::sip::Request<'_>, which: usize) -> &'r Option<Cow
     }
 }
 
+/// Found by the fuzz target: the last line has no line end, only half of one.
+#[test]
+fn a_message_cut_inside_a_line_end_is_read_as_the_reference_reads_it() {
+    for input in [
+        "SIP/2.0 401\r",
+        "INVITE sip:1@e SIP/2.0\r",
+        "SIP/2.0 200 OK\r\ni: a\r",
+    ] {
+        assert!(parse(input.as_bytes()).is_some(), "{input:?}");
+        assert_same_as_reference(input.as_bytes()).unwrap();
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4096))]
 
@@ -193,6 +210,7 @@ proptest! {
     fn sip_like_input_is_read_as_the_reference_reads_it(
         start in prop::sample::select(vec![
             "", "INVITE sip:1@e.com SIP/2.0\r\n", "SIP/2.0 200 OK\r\n",
+            "\r\n\r\nREGISTER  sip:1 union@e.com\tsip/2.0 \r\n", "sip/2.0  401\tNo\n",
         ]),
         pieces in prop_oneof![
             3 => prop::collection::vec(line(), 0..12),
@@ -227,8 +245,8 @@ proptest! {
 
         let r = parse_request(message.as_bytes()).expect("a request");
         prop_assert_eq!(r.method, Method::Invite);
-        prop_assert_eq!(r.request_uri, "sip:900@pbx");
-        prop_assert_eq!(r.request_user, Some("900"));
+        prop_assert!(matches!(r.request_uri, Cow::Borrowed("sip:900@pbx")));
+        prop_assert_eq!(r.request_user(), Some("900"));
         prop_assert!(!r.folded);
         prop_assert_eq!(r.duplicate, None);
         for (which, value) in values.iter().enumerate() {
@@ -278,7 +296,9 @@ proptest! {
         let asked = transaction_key(
             request.via_branch(), request.call_id.as_deref(), request.cseq.as_deref(),
         );
-        let answered = transaction_key(response.via_branch(), response.call_id, response.cseq);
+        let answered = transaction_key(
+            response.via_branch(), response.call_id.as_deref(), response.cseq.as_deref(),
+        );
         prop_assert!(asked.as_ref().is_some_and(|k| !k.is_empty() && k.len() <= 128));
         prop_assert_eq!(asked, answered);
     }

@@ -8,23 +8,47 @@
 # tarball. Read that one to see what is installed and where.
 set -eu
 
-SCRIPT="https://raw.githubusercontent.com/sippulse/tfps/master/packaging/install.sh"
+REPO="sippulse/tfps"
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || die "curl is required"
+get() { curl -fsSL --proto '=https' --proto-redir '=https' "$@"; }
 
-TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT INT TERM
-curl -fsSL -o "$TMP" "$SCRIPT" || die "could not download $SCRIPT"
-
-# Environment knobs (TFPS_VERSION, TFPS_TARBALL, TFPS_FORCE_BUILD) pass through sudo
-# explicitly, because sudo resets the environment by default.
-if [ "$(id -u)" -eq 0 ]; then
-    sh "$TMP"; exit $?
+# The installer comes from the same release as the binaries, not from whatever the default
+# branch holds today, so pinning a version pins both.
+VERSION="${TFPS_VERSION:-latest}"
+if [ "$VERSION" = latest ]; then
+    url=$(get -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") \
+        || die "could not find the latest release"
+    VERSION=${url##*/}
 fi
-command -v sudo >/dev/null 2>&1 || die "not root and sudo is not available; run as root"
-sudo env \
-    ${TFPS_VERSION:+TFPS_VERSION="$TFPS_VERSION"} \
+case "$VERSION" in
+    ''|latest|releases|*[!A-Za-z0-9._-]*) die "unexpected release name: $VERSION" ;;
+esac
+SCRIPT="https://raw.githubusercontent.com/$REPO/$VERSION/packaging/install.sh"
+
+# A relative tarball path means the directory the administrator is in now.
+case "${TFPS_TARBALL:-}" in
+    ''|/*|*://*) ;;
+    *) TFPS_TARBALL="$(pwd)/$TFPS_TARBALL" ;;
+esac
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+get -o "$TMP/install.sh" "$SCRIPT" || die "could not download $SCRIPT"
+# Installers up to v0.3.1 trust the current directory when it looks like the repository.
+# Run from an empty one of our own, there is nothing to trust.
+cd "$TMP"
+
+# The knobs pass through sudo explicitly, because sudo resets the environment by default.
+set -- env TFPS_VERSION="$VERSION" \
     ${TFPS_TARBALL:+TFPS_TARBALL="$TFPS_TARBALL"} \
+    ${TFPS_SHA256:+TFPS_SHA256="$TFPS_SHA256"} \
+    ${TFPS_FROM_SOURCE:+TFPS_FROM_SOURCE="$TFPS_FROM_SOURCE"} \
     ${TFPS_FORCE_BUILD:+TFPS_FORCE_BUILD="$TFPS_FORCE_BUILD"} \
-    sh "$TMP"
+    sh "$TMP/install.sh"
+if [ "$(id -u)" -ne 0 ]; then
+    command -v sudo >/dev/null 2>&1 || die "not root and sudo is not available; run as root"
+    set -- sudo "$@"
+fi
+"$@"

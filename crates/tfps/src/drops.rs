@@ -204,7 +204,9 @@ pub fn request_line(preview: &[u8]) -> String {
     let mut out: String = line
         .iter()
         .map(|b| {
-            if b.is_ascii_graphic() || *b == b' ' {
+            // A quote or a backslash would let the sender close `request="…"` in the
+            // `DROPPED` line and write fields of its own after it.
+            if (b.is_ascii_graphic() || *b == b' ') && !matches!(*b, b'"' | b'\\') {
                 *b as char
             } else {
                 '.'
@@ -253,6 +255,8 @@ pub struct DropSummary {
     pub reason: Option<(String, String)>,
     /// The last running count the kernel reported, to turn totals into deltas.
     kernel_count: u64,
+    /// When the reading `kernel_count` comes from was taken.
+    counted_ns: u64,
     /// How much of `drops` has been handed to the database.
     flushed_drops: u64,
     /// How much of `events` has been handed to the database.
@@ -275,6 +279,7 @@ impl DropSummary {
             last_line: String::new(),
             reason: None,
             kernel_count: 0,
+            counted_ns: 0,
             flushed_drops: 0,
             flushed_events: 0,
             announced_ns: None,
@@ -414,29 +419,37 @@ impl Ledger {
     /// difference — unless it went backwards, which is the per-source entry having
     /// been evicted and recreated: everything before the reset already counted, and
     /// the new value is everything since. One rule for events and for map reads.
-    fn absorb(s: &mut DropSummary, kernel_drops: u64) {
-        let delta = if kernel_drops > s.kernel_count {
-            kernel_drops - s.kernel_count
-        } else if kernel_drops == s.kernel_count {
-            0
-        } else {
+    ///
+    /// `at` tells a reset from a **late** reading. Events cross CPUs and a queue, so one can
+    /// arrive after a newer count was already folded in; taking its lower number for a reset
+    /// would add that source's whole count a second time.
+    fn absorb(s: &mut DropSummary, kernel_drops: u64, at: u64) {
+        const REORDER_NS: u64 = 1_000_000;
+        let stale = at.saturating_add(REORDER_NS) < s.counted_ns;
+        let backwards = kernel_drops < s.kernel_count;
+        if stale || (backwards && at <= s.counted_ns.saturating_add(REORDER_NS)) {
+            return;
+        }
+        s.drops += if backwards {
             kernel_drops
+        } else {
+            kernel_drops - s.kernel_count
         };
         s.kernel_count = kernel_drops;
-        s.drops += delta;
+        s.counted_ns = s.counted_ns.max(at);
     }
 
     /// Folds the kernel's per-source total in, from the sampling map rather than from
     /// an event. Not an announcement and not an event: the sample stays what it was.
     pub fn sync_count(&mut self, src: Ipv4Addr, kernel_drops: u64, now_ns: u64) {
         let s = self.entry(src, now_ns);
-        Self::absorb(s, kernel_drops);
+        Self::absorb(s, kernel_drops, now_ns);
     }
 
     /// Folds one event in and says how loudly to report it.
     pub fn record(&mut self, ev: &DropEvent) -> Announce {
         let s = self.entry(ev.src, ev.ts_ns);
-        Self::absorb(s, ev.drops);
+        Self::absorb(s, ev.drops, ev.ts_ns);
         s.events += 1;
         if s.events == 1 {
             s.first_ns = ev.ts_ns;
@@ -964,5 +977,30 @@ mod tests {
             line.contains("reason=unrecorded detail=-"),
             "a block this process did not place must not be given an invented reason: {line}"
         );
+    }
+
+    #[test]
+    fn a_late_event_is_not_taken_for_a_reset() {
+        let mut l = Ledger::new();
+        l.record(&ev(10, A, 1_000));
+        // Another CPU's event, microseconds apart, with the lower count.
+        let mut near = ev(10, A, 999);
+        near.ts_ns += 5_000;
+        l.record(&near);
+        assert_eq!(l.summary(A).unwrap().drops, 1_000);
+        // Queued before the map was read, drained after.
+        l.sync_count(A, 1_500, 20_000_000_000);
+        l.record(&ev(15, A, 1_200));
+        assert_eq!(l.summary(A).unwrap().drops, 1_500);
+        // From before an eviction, drained after the new entry was seen.
+        l.record(&ev(30, A, 3));
+        l.record(&ev(19, A, 1_499));
+        assert_eq!(l.summary(A).unwrap().drops, 1_503);
+    }
+
+    #[test]
+    fn a_request_line_cannot_forge_fields() {
+        let line = request_line(b"OPTIONS sip:x\" reason=manual detail=\"\\ SIP/2.0\r\n");
+        assert!(!line.contains(['"', '\\']), "{line}");
     }
 }

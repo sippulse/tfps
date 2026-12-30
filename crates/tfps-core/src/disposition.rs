@@ -59,12 +59,21 @@ pub enum Gate<E> {
 ///
 /// A UDP source can be spoofed, so these verdicts are the ones a spoofer can trigger
 /// against somebody else's address. The operator can keep them report-only with
-/// `--no-enforce-one-way`. `auth-failed` is deliberately absent: it needs a response from
-/// the expected responder, so it is bidirectional evidence.
+/// `--no-enforce-one-way`.
+///
+/// `auth-failed` is absent because its source **echoed a nonce the softswitch sent to that
+/// address**, which a spoofer never sees. A `401` alone proves only that the softswitch
+/// answered: rejections from a source that proved nothing are `auth-unproven`, and one-way.
 pub fn is_one_way(kind: &str) -> bool {
     matches!(
         kind,
-        "user-agent" | "scanner" | "injection" | "ambiguous-header" | "reg-scan" | "auth-volume"
+        "user-agent"
+            | "scanner"
+            | "injection"
+            | "ambiguous-header"
+            | "reg-scan"
+            | "auth-volume"
+            | "auth-unproven"
     )
 }
 
@@ -120,12 +129,13 @@ mod tests {
             "ambiguous-header",
             "reg-scan",
             "auth-volume",
+            "auth-unproven",
         ] {
             assert!(is_one_way(kind), "{kind}");
         }
         assert!(
             !is_one_way("auth-failed"),
-            "a 401 needs the expected responder"
+            "the source echoed a nonce sent to it"
         );
         assert!(!is_one_way("apiban"), "the feed is not request evidence");
         assert!(!is_one_way("unknown"));

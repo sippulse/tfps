@@ -9,10 +9,11 @@
 #
 # Where the binaries come from, in order:
 #   1. TFPS_TARBALL=<file or URL>   a release tarball you already have (air-gapped hosts,
-#                                   or a build from another machine)
-#   2. a checkout                   when run from inside the repository
-#   3. the GitHub release           TFPS_VERSION=latest (default) or a tag such as v0.3.1
-#   4. the source                   built here, only when the host can afford it
+#                                   or a build from another machine). A URL must be https
+#                                   and needs TFPS_SHA256=<hex>, or a .sha256 beside it
+#   2. a checkout                   when this script is run as packaging/install.sh of one
+#   3. the source of master         only with TFPS_FROM_SOURCE=1
+#   4. the GitHub release           TFPS_VERSION=latest (default) or a tag such as v0.4.0
 #
 # Everything is idempotent: run it again to upgrade. /etc/tfps/config.json is written
 # only when absent and is never overwritten. INSTALL.md has the long version.
@@ -28,6 +29,10 @@ UNIT_DST=/etc/systemd/system/tfps.service
 CONF_DST=/etc/tfps/config.json
 # A source build on a small box can starve the softswitch it is meant to protect.
 BUILD_MIN_MEM_MB=1500
+
+case "$VERSION" in
+    ''|*[!A-Za-z0-9._-]*) printf 'install.sh: bad TFPS_VERSION\n' >&2; exit 1 ;;
+esac
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
@@ -97,6 +102,10 @@ if [ ! -f /usr/include/bpf/bpf_helpers.h ]; then
 fi
 
 # ----------------------------------------------------------- 2. get the binaries
+# The current directory is never consulted: the one-liner runs wherever the administrator
+# happens to be, and in a shared directory anyone can leave a tree that looks like this
+# repository. A checkout is recognised by where this script itself is.
+#
 # On exit from this section: $SRC has ebpf/tfps_xdp.c and packaging/, $BIN has tfps and
 # tfps_ctl, and $ORIGIN says where they came from, for the summary line.
 SRC=""; BIN=""; ORIGIN=""
@@ -111,20 +120,70 @@ unpack_tarball() {
         || die "the tarball does not have the expected layout ($ASSET/tfps, tfps_ctl, ebpf/tfps_xdp.c)"
 }
 
+verify_sha256() {
+    # $1: file   $2: the expected digest, in hex
+    got=$(sha256sum "$1" | cut -d' ' -f1)
+    want=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+    [ "$got" = "$want" ] || die "checksum mismatch: expected $want, got $got"
+}
+
+digest_in() {
+    # The digest a .sha256 file holds: 64 hex characters, or nothing.
+    head -n1 "$1" | cut -d' ' -f1 | grep -Ex '[0-9A-Fa-f]{64}' || true
+}
+
+https_get() {
+    # $1: URL   $2: output. Prints the HTTP status, 000 when there was none.
+    curl -sSL --proto '=https' --proto-redir '=https' -o "$2" -w '%{http_code}' "$1" || true
+}
+
 fetch_release() {
-    # Returns 1 quietly when there is no such release; the caller decides what next.
+    # Returns 1 only when GitHub says there is no such release. Any other failure stops
+    # here: a network that fails must not choose where the code comes from.
     if [ "$VERSION" = latest ]; then
         base="https://github.com/$REPO/releases/latest/download"
     else
         base="https://github.com/$REPO/releases/download/$VERSION"
     fi
-    curl -fsSL -o "$TMP/$ASSET.tar.gz" "$base/$ASSET.tar.gz" 2>/dev/null || return 1
-    curl -fsSL -o "$TMP/$ASSET.tar.gz.sha256" "$base/$ASSET.tar.gz.sha256" \
+    code=$(https_get "$base/$ASSET.tar.gz" "$TMP/$ASSET.tar.gz")
+    case "$code" in
+        200) ;;
+        404) return 1 ;;
+        *) die "could not download the release (HTTP $code); nothing was installed" ;;
+    esac
+    code=$(https_get "$base/$ASSET.tar.gz.sha256" "$TMP/$ASSET.tar.gz.sha256")
+    [ "$code" = 200 ] \
         || die "the release has a tarball but no checksum; refusing to install unverified binaries"
-    ( cd "$TMP" && sha256sum -c --quiet "$ASSET.tar.gz.sha256" ) \
-        || die "checksum mismatch on $ASSET.tar.gz"
+    want=${TFPS_SHA256:-$(digest_in "$TMP/$ASSET.tar.gz.sha256")}
+    [ -n "$want" ] || die "the release checksum is not a SHA-256"
+    verify_sha256 "$TMP/$ASSET.tar.gz" "$want"
     unpack_tarball "$TMP/$ASSET.tar.gz"
     ORIGIN="release $VERSION"
+}
+
+checkout_root() {
+    # Prints the repository this script belongs to, if it was run from one.
+    case "$0" in */*) ;; *) return 0 ;; esac
+    [ -f "$0" ] && [ "$(basename "$0")" = install.sh ] || return 0
+    here=$(cd "$(dirname "$0")" && pwd -P) || return 0
+    [ "$(basename "$here")" = packaging ] || return 0
+    root=$(dirname "$here")
+    [ -f "$root/Cargo.toml" ] && [ -f "$root/ebpf/tfps_xdp.c" ] \
+        && [ -f "$root/packaging/tfps.service" ] || return 0
+    printf '%s' "$root"
+}
+
+require_trusted() {
+    # Everything named is installed as root, so it must belong to root or to whoever ran
+    # sudo, and nobody else may write to it.
+    for p in "$@"; do
+        [ -e "$p" ] || continue
+        owner=$(stat -Lc %u "$p")
+        [ "$owner" = 0 ] || [ "$owner" = "${SUDO_UID:-0}" ] \
+            || die "$p belongs to uid $owner, not to root or to you; refusing to install it"
+        [ -z "$(find -L "$p" -maxdepth 0 -perm -0002)" ] \
+            || die "$p is writable by anyone; refusing to install it"
+    done
 }
 
 build_from_source() {
@@ -145,7 +204,7 @@ build_from_source() {
     if [ -z "$cargo_bin" ]; then
         say "installing a temporary Rust toolchain (nothing is left behind)"
         export CARGO_HOME="$TMP/cargo" RUSTUP_HOME="$TMP/rustup"
-        curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --no-modify-path \
+        curl -fsSL --proto '=https' https://sh.rustup.rs | sh -s -- -y -q --profile minimal --no-modify-path \
             --target "$MUSL_TARGET" >/dev/null
         cargo_bin="$CARGO_HOME/bin/cargo"
     else
@@ -157,42 +216,55 @@ build_from_source() {
     BIN="$1/target/$MUSL_TARGET/release"
 }
 
+CHECKOUT=$(checkout_root)
 if [ -n "${TFPS_TARBALL:-}" ]; then
     case "$TFPS_TARBALL" in
-        http://*|https://*)
-            curl -fsSL -o "$TMP/$ASSET.tar.gz" "$TFPS_TARBALL" || die "could not download $TFPS_TARBALL"
+        https://*)
+            code=$(https_get "$TFPS_TARBALL" "$TMP/$ASSET.tar.gz")
+            [ "$code" = 200 ] || die "could not download $TFPS_TARBALL (HTTP $code)"
+            want=${TFPS_SHA256:-}
+            if [ -z "$want" ]; then
+                code=$(https_get "$TFPS_TARBALL.sha256" "$TMP/url.sha256")
+                if [ "$code" = 200 ]; then want=$(digest_in "$TMP/url.sha256"); fi
+            fi
+            [ -n "$want" ] || die "no checksum for $TFPS_TARBALL: pass TFPS_SHA256=<hex>"
+            verify_sha256 "$TMP/$ASSET.tar.gz" "$want"
             unpack_tarball "$TMP/$ASSET.tar.gz" ;;
+        *://*)
+            die "TFPS_TARBALL must be a file or an https:// URL" ;;
         *)
             [ -f "$TFPS_TARBALL" ] || die "no such file: $TFPS_TARBALL"
+            if [ -n "${TFPS_SHA256:-}" ]; then verify_sha256 "$TFPS_TARBALL" "$TFPS_SHA256"; fi
             unpack_tarball "$TFPS_TARBALL" ;;
     esac
     ORIGIN="tarball $TFPS_TARBALL"
-elif [ -f Cargo.toml ] && [ -f ebpf/tfps_xdp.c ] && [ -f packaging/tfps.service ]; then
-    if [ -x "target/$MUSL_TARGET/release/tfps" ] && [ -x "target/$MUSL_TARGET/release/tfps_ctl" ]; then
-        SRC=$(pwd); BIN="$SRC/target/$MUSL_TARGET/release"
+elif [ -n "$CHECKOUT" ]; then
+    built="$CHECKOUT/target/$MUSL_TARGET/release"
+    require_trusted "$CHECKOUT" "$CHECKOUT/Cargo.toml" "$CHECKOUT/ebpf" \
+        "$CHECKOUT/ebpf/tfps_xdp.c" "$CHECKOUT/packaging" "$CHECKOUT/packaging/tfps.service" \
+        "$CHECKOUT/target" "$CHECKOUT/target/$MUSL_TARGET" "$built" "$built/tfps" "$built/tfps_ctl"
+    if [ -x "$built/tfps" ] && [ -x "$built/tfps_ctl" ]; then
+        SRC="$CHECKOUT"; BIN="$built"
     else
-        build_from_source "$(pwd)"
+        build_from_source "$CHECKOUT"
     fi
-    ORIGIN="checkout $(git rev-parse --short HEAD 2>/dev/null || echo '(not a git checkout)')"
-elif fetch_release; then
-    :
-else
-    if [ "$VERSION" != latest ]; then
-        die "no release named $VERSION has a $ASSET.tar.gz asset"
-    fi
-    say "no release with prebuilt binaries yet; building from source"
-    curl -fsSL -o "$TMP/src.tar.gz" "https://github.com/$REPO/archive/refs/heads/master.tar.gz" \
-        || die "could not download the source"
+    ORIGIN="checkout $CHECKOUT"
+elif [ "${TFPS_FROM_SOURCE:-0}" = 1 ]; then
+    code=$(https_get "https://github.com/$REPO/archive/refs/heads/master.tar.gz" "$TMP/src.tar.gz")
+    [ "$code" = 200 ] || die "could not download the source (HTTP $code)"
     mkdir -p "$TMP/src" && tar -xzf "$TMP/src.tar.gz" -C "$TMP/src" --strip-components=1
     build_from_source "$TMP/src"
     ORIGIN="source (master)"
+elif ! fetch_release; then
+    die "no release '$VERSION' with a $ASSET.tar.gz. To build the unreleased source of
+           master on this host instead, set TFPS_FROM_SOURCE=1"
 fi
 
 # --------------------------------------------- 3. compile XDP against this kernel
 say "1/4 compiling the XDP program against this kernel's BTF"
 bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$TMP/vmlinux.h"
 cp "$SRC/ebpf/tfps_xdp.c" "$TMP/"
-( cd "$TMP" && clang -O2 -g -target bpf -c tfps_xdp.c -o tfps_xdp.o )
+( cd "$TMP" && clang -O2 -g -mcpu=v3 -target bpf -c tfps_xdp.c -o tfps_xdp.o )
 
 # ------------------------------------------------------------------- 4. install
 say "2/4 installing binaries and the BPF object"
